@@ -61,6 +61,8 @@ impl Dimension {
     pub const VOLUME: Dimension = Dimension::new(0, 3, 0, 0, 0);
     /// Pressure, `mass / (length * time ** 2)`.
     pub const PRESSURE: Dimension = Dimension::new(1, -1, -2, 0, 0);
+    /// A molar concentration, amount of substance per volume.
+    pub const CONCENTRATION: Dimension = Dimension::new(0, -3, 0, 1, 0);
 
     /// A dimension from its five exponents.
     pub const fn new(mass: i32, length: i32, time: i32, substance: i32, activity: i32) -> Self {
@@ -452,7 +454,13 @@ const fn base(
 /// into `liter / kilogram`. Its symbol `m` is also the symbol of the milli
 /// prefix, which the ordering of [`lookup`] resolves: a bare spelling wins, so
 /// `m` is a meter while `mm`, `mg` and `ml` decompose.
-const BASES: [Base; 13] = [
+///
+/// `molar` is `mole / liter` with the symbol `M`, as in pint's default registry:
+/// the unit a model writes the concentration of a species in (`mM`, `µM`, `nM`),
+/// which a host hands the kernel as it is (#23). `M` is also the symbol of the
+/// mega prefix; the same ordering makes a bare `M` a molar and `Mg` a megagram,
+/// as in pint.
+const BASES: [Base; 14] = [
     base("gram", &["g"], Dimension::MASS, 1e-3, true),
     base("meter", &["m", "metre"], Dimension::LENGTH, 1.0, true),
     base(
@@ -467,6 +475,7 @@ const BASES: [Base; 13] = [
     base("hour", &["h", "hr"], Dimension::TIME, 3600.0, false),
     base("day", &["d"], Dimension::TIME, 86400.0, false),
     base("mole", &["mol"], Dimension::SUBSTANCE, 1.0, true),
+    base("molar", &["M"], Dimension::CONCENTRATION, 1e3, true),
     base("IU", &["IU"], Dimension::ACTIVITY, 1.0, true),
     base(
         "millimeter_Hg",
@@ -481,7 +490,7 @@ const BASES: [Base; 13] = [
 ];
 
 /// An SI prefix. Prefixes apply only to the units flagged `prefixable` (gram,
-/// liter, second, mole, IU): nothing in the package spells a prefixed hour, and
+/// meter, liter, second, mole, molar, IU): nothing in the package spells a prefixed hour, and
 /// rejecting `kilohour` is deliberate, a curated registry is not a pint clone.
 ///
 /// A prefix is: the long name, the spellings accepted as a symbol (the first

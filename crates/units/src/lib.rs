@@ -218,6 +218,120 @@ mod tests {
     }
 
     #[test]
+    fn a_molar_concentration_is_read_as_pint_reads_it() {
+        // the unit a model writes the concentration of a species in (#23); the
+        // expected values are a live run of `ureg.parse_units` and of
+        // `short_unit` of pkpdutils
+        for (input, expected, short) in [
+            ("M", "molar", "M"),
+            ("molar", "molar", "M"),
+            ("mM", "millimolar", "mM"),
+            ("millimolar", "millimolar", "mM"),
+            ("\u{3bc}M", "micromolar", "\u{3bc}M"),
+            ("\u{b5}M", "micromolar", "\u{3bc}M"),
+            ("uM", "micromolar", "\u{3bc}M"),
+            ("micromolar", "micromolar", "\u{3bc}M"),
+            ("nM", "nanomolar", "nM"),
+            ("pM", "picomolar", "pM"),
+            ("mM/min", "millimolar / minute", "mM/min"),
+        ] {
+            assert_eq!(unit_str(input).unwrap(), expected, "input {input}");
+            assert_eq!(short_unit(expected), short, "input {input}");
+        }
+        // a bare `M` is a molar and a prefixed unit after the symbol of mega is
+        // still a mega one, as in pint
+        assert_eq!(unit_str("Mg").unwrap(), "megagram");
+        assert_eq!(unit_str("Ms").unwrap(), "megasecond");
+        // a molar concentration equals the amount per volume it stands for
+        let molar = parse_unit("mM").unwrap();
+        let per_volume = parse_unit("mmol/l").unwrap();
+        assert_eq!(molar.dimension(), per_volume.dimension());
+        assert!((molar.factor() / per_volume.factor() - 1.0).abs() < 1e-15);
+        assert_eq!(
+            parse_unit("nM").unwrap().factor() / parse_unit("nmol/l").unwrap().factor(),
+            1.0
+        );
+    }
+
+    #[test]
+    fn the_parameters_of_a_molar_concentration_are_those_of_pint() {
+        // `parameter_unit` of pkpdutils on the same expression and units
+        for (expression, unit, time, dose, expected, factor) in [
+            (
+                "({unit}) * ({time})",
+                "mM",
+                "hr",
+                "mg",
+                "hour * millimolar",
+                1.0,
+            ),
+            (
+                "({dose}) / (({unit}) * ({time}))",
+                "mM",
+                "min",
+                "mmol",
+                "liter / hour",
+                60.0,
+            ),
+            (
+                "({dose}) / (({unit}) * ({time}))",
+                "\u{b5}M",
+                "hr",
+                "mg",
+                "milligram / hour / micromolar",
+                1.0,
+            ),
+            ("({dose}) / ({unit})", "nM", "hr", "nmol", "liter", 1.0),
+            (
+                "({dose}) / ({unit})",
+                "\u{b5}M",
+                "hr",
+                "\u{b5}mol/kg",
+                "liter / kilogram",
+                1.0,
+            ),
+            (
+                "(({unit}) * ({time})) / ({dose})",
+                "uM",
+                "hr",
+                "mg",
+                "hour * micromolar / milligram",
+                1.0,
+            ),
+            (
+                "({unit}) / ({dose})",
+                "pM",
+                "hr",
+                "pmol",
+                "picomolar / picomole",
+                1.0,
+            ),
+            (
+                "({unit}) * ({time}) ** 2",
+                "M",
+                "min",
+                "mol",
+                "minute ** 2 * molar",
+                1.0,
+            ),
+        ] {
+            let ctx = UnitContext {
+                unit,
+                time,
+                dose: Some(dose),
+                amount: None,
+                volume: None,
+            };
+            let (s, f) = parameter_unit(expression, &ctx).unwrap();
+            assert_eq!(s, expected, "{expression} of {unit}, {time}, {dose}");
+            assert!(
+                (f / factor - 1.0).abs() < 1e-12,
+                "{expression}: {f} != {factor}"
+            );
+        }
+    }
+
+    #[test]
     fn fm_is_a_femtometer_here_and_a_fermi_in_pint() {
         // the one spelling of a unit the registry holds which pint names
         // differently, found by probing the whole spelling space against pint.
