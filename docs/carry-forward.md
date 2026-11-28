@@ -22,7 +22,7 @@ The foundation plan built the workspace, the dependency catalogue, the wire enum
 
 Three wire shapes depart from the "a variant enum is externally tagged" constraint because Python spells them otherwise: `Blq` and `BlqSetting` untagged, `LabelWire` adjacently tagged. All three are forced by `BLQAction | float`, `BLQHandling | BLQRules` and `{"type", "value"}`.
 
-`fm` resolves to femtometre rather than to pint's femtomolar. It is the one spelling of the registry that names a different unit from pint's, recorded in the `pkpdutils_units` crate documentation, and no caller can observe it because femtomolar reaches no PK parameter.
+`fm` resolves to femtometre rather than to pint's fermi. It is the one spelling of the registry that names a different unit from pint's, recorded in the `pkpdutils_units` crate documentation; both are the same length, so no PK parameter can tell them apart. `fM` is a femtomolar, as in pint.
 
 ## Open minors
 
