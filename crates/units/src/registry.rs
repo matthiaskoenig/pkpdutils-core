@@ -1,8 +1,8 @@
 //! The curated unit registry and the parser.
 //!
 //! Covers mass, length, volume (`length ** 3`), time, amount of substance,
-//! activity (`IU`), pressure and the dimensionless `dimensionless`, `count` and
-//! `none`. Temperature is deliberately absent.
+//! molar concentration (`molar`, `M`), activity (`IU`), pressure and the
+//! dimensionless `dimensionless`, `count` and `none`. Temperature is deliberately absent.
 //!
 //! Of the units it does hold it accepts every spelling pint does, because a host
 //! string comes from code written against pint: a prefix name or symbol with a
