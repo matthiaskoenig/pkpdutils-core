@@ -52,6 +52,8 @@ A request is the `analysis/1` contract of `pkpdutils-abi`: the `batch` carries t
 
 The answer is the header and one payload: `column(name)` is a view of the payload, `header.columns` names every column with its unit and its width (a point variable such as `interval_auc` carries several values per sample), and `header.coords` carries the sample labels through. The payload of an answer is a copy, so an answer stays valid after the next call.
 
+The memory of an instance grows to 4 GiB, the whole address space of wasm32, where the engines of 64-bit browsers and Node allow it. The module returns its addresses and lengths as the `i32` of wasm, which JavaScript reads signed, so the loader reads them unsigned and an answer above 2 GiB of the memory reads back like any other; a page which calls the exports itself does the same (`ptr >>> 0`). One answer is at most 2 GiB less 8 bytes, the largest allocation Rust allows on wasm32; a batch past that is an `internal` error which says to analyse it in shards.
+
 ## A pool of workers
 
 A wasm instance is single threaded. The pool compiles the module once, runs one instance per worker and cuts the rows of a batch into one shard per worker:

@@ -25,14 +25,21 @@ use std::cell::RefCell;
 
 use pkpdutils_core::{ErrorClass, KernelError};
 
-/// The largest output this host builds, 2 GiB.
+/// The largest output this host builds: the largest allocation of [`ALIGN`] Rust allows.
 ///
-/// A result of 51 columns over 100 000 samples is 40 MB and well inside it. The ceiling is here
-/// because the allocator of a wasm instance aborts the instance when it cannot grow, which is a
-/// trap a page cannot read: a request whose answer would be absurdly large is answered with
-/// [`ErrorClass::Internal`] instead, while an allocation which fails below the ceiling is the
-/// trap it is, reported by the loader as the memory it is.
-pub(crate) const MAX_OUTPUT_BYTES: usize = 1 << 31;
+/// No allocation of Rust is larger than `isize::MAX` bytes, and [`Layout`] refuses one whose
+/// size rounded up to its alignment is, so this is `isize::MAX` less 7: 2 GiB less 8 bytes on
+/// `wasm32`, whatever the memory, which grows to 4 GiB there. It is a ceiling of the language
+/// and not of the memory: an output this large fits a memory of 4 GiB anywhere, above 2^31
+/// included. A result of 51 columns over 100 000 samples is 40 MB and well inside it.
+///
+/// The ceiling is checked by the arithmetic before anything is allocated, which is what keeps
+/// the two reasons an output is not written apart: past it, [`Aligned::new`] would fail as an
+/// allocation the instance had no memory for, and a page told that looks for memory where a
+/// batch to analyse in shards is the fix. Below it, an allocation which fails is the instance
+/// out of memory it is: [`Aligned::new`] asks the allocator directly and reads a null pointer,
+/// where a `Vec` would abort the instance, so either way the page reads a sentence.
+pub(crate) const MAX_OUTPUT_BYTES: usize = isize::MAX as usize - (ALIGN - 1);
 
 /// The alignment of an output, so the values of a payload are 8 aligned in the memory.
 const ALIGN: usize = 8;
@@ -262,9 +269,10 @@ pub(crate) fn published_text() -> Option<String> {
 /// therefore the `i32` of the wasm type system, so the exported signature is the one a page
 /// expects. Written that way they are also the addresses of the host this crate is tested on,
 /// where a pointer is 64 bits wide: an `i32` in the signature would make every one of these
-/// four functions untestable outside wasm. The one caveat of that signature is an address at or
-/// above 2^31, which a page reads back as a negative number; it needs a memory past 2 GiB, the
-/// ceiling of one output of this host, which no answer of it reaches.
+/// four functions untestable outside wasm. A page reads them unsigned (`>>> 0` in JavaScript):
+/// the memory grows to 4 GiB, and an address at or above 2^31 of a memory past 2 GiB is
+/// negative read as the signed `i32` it is typed as. The loader of the npm package does so, and
+/// `js/test/memory.test.mjs` places a request and an answer there.
 #[unsafe(no_mangle)]
 pub extern "C" fn pkpd_output_ptr() -> usize {
     OUTPUT.with_borrow(|slot| slot.as_ref().map_or(0, Aligned::addr))
@@ -415,8 +423,8 @@ pub(crate) mod tests {
     #[test]
     fn an_answer_past_the_ceiling_is_refused_by_the_arithmetic_and_never_allocated() {
         // the ceiling is reached without allocating anything: a slice this long cannot exist,
-        // so the length of one is handed to the arithmetic directly. A payload of 2 GiB is 2^28
-        // values and one value more is over it.
+        // so the length of one is handed to the arithmetic directly. The payload of the ceiling
+        // is a multiple of 8 bytes, and its values with the header in front are over it.
         let values = MAX_OUTPUT_BYTES / 8;
         let header = r#"{"n_rows":1}"#;
         let start = payload_start(header.len());
@@ -433,6 +441,18 @@ pub(crate) mod tests {
         );
         // a count whose bytes overflow a `usize` is the same answer and no panic
         assert_eq!(len(usize::MAX), None);
+    }
+
+    #[test]
+    fn the_ceiling_is_the_largest_allocation_rust_allows() {
+        // what `Aligned::new` asks for: the ceiling is a layout, and one byte more is not, so
+        // an output past the ceiling is too large for any memory and never out of memory
+        assert!(Layout::from_size_align(MAX_OUTPUT_BYTES, ALIGN).is_ok());
+        assert!(Layout::from_size_align(MAX_OUTPUT_BYTES + 1, ALIGN).is_err());
+        assert_eq!(MAX_OUTPUT_BYTES % ALIGN, 0);
+        // on wasm32 that is 2 GiB less 8 bytes, the language and not the memory of 4 GiB
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(MAX_OUTPUT_BYTES, (1 << 31) - 8);
     }
 
     #[test]
