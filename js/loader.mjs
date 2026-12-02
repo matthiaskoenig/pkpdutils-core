@@ -64,12 +64,18 @@ const decoder = new TextDecoder();
  * of the output, then the `f64` values little endian and row major. The values are copied out,
  * because the next call of the instance writes over them.
  *
+ * An address and a length are unsigned: the exports of the module return them as the `i32` of
+ * wasm, which JavaScript reads signed, so an address at or above 2^31 of a memory past 2 GiB
+ * arrives negative and is read here as the `u32` it is. A memory of wasm32 grows to 4 GiB.
+ *
  * @param {WebAssembly.Memory} memory the memory of the instance
- * @param {number} ptr the address of the output
- * @param {number} len its length in bytes
+ * @param {number} ptr the address of the output, as the module returns it
+ * @param {number} len its length in bytes, as the module returns it
  * @returns {{header: object, values: Float64Array}}
  */
 export function readOutput(memory, ptr, len) {
+  ptr = unsigned(ptr);
+  len = unsigned(len);
   if (ptr === 0 || len === 0) {
     throw new KernelError(
       "internal",
@@ -83,6 +89,19 @@ export function readOutput(memory, ptr, len) {
   // `slice` copies, which is what makes an answer outlive the next call
   const values = new Float64Array(memory.buffer.slice(ptr + start, ptr + len));
   return { header, values };
+}
+
+/**
+ * An address or a length the module returned, as the `u32` it is.
+ *
+ * The addresses and the lengths of the module are `usize`, the `u32` of wasm32 and the `i32` of
+ * its type system, and JavaScript reads an `i32` signed.
+ *
+ * @param {number} value an `i32` of an export
+ * @returns {number} the same bits read unsigned
+ */
+function unsigned(value) {
+  return value >>> 0;
 }
 
 /**
@@ -167,7 +186,7 @@ export async function createRuntime({ module, expectFormat = OUTPUT_FORMAT }) {
       );
     }
     const bytes = encoder.encode(typeof request === "string" ? request : JSON.stringify(request));
-    const ptr = exports.pkpd_alloc(bytes.length);
+    const ptr = unsigned(exports.pkpd_alloc(bytes.length));
     if (ptr === 0 && bytes.length > 0) {
       throw new KernelError(
         "internal",
@@ -253,8 +272,8 @@ function errorOf(header) {
  */
 function panicOf(exports, trap) {
   try {
-    const ptr = exports.pkpd_output_ptr();
-    const len = exports.pkpd_output_len();
+    const ptr = unsigned(exports.pkpd_output_ptr());
+    const len = unsigned(exports.pkpd_output_len());
     if (ptr !== 0 && len !== 0) {
       const { header } = readOutput(exports.memory, ptr, len);
       if (header.error?.kind === "panic") {
