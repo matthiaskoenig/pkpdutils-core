@@ -3,6 +3,11 @@ on:
   push:
     branches: [develop]
   pull_request:
+
+# no job writes to the repository: the token of every job is read-only
+permissions:
+  contents: read
+
 jobs:
   checks:
     runs-on: ubuntu-latest
