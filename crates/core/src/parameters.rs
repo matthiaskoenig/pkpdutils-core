@@ -21,7 +21,7 @@
 
 use pkpdutils_abi::{NcaFlag, NcaOptions, Route, TerminalMethod};
 
-use crate::auc::{Areas, trapezoid, trapezoid_until};
+use crate::auc::{Areas, DeltaAreas, trapezoid, trapezoid_until};
 use crate::blq::{apply_blq, packed_mask, resolve_lloq};
 use crate::dose::{ReferenceDose, bolus_c0, dose_value, insert_dose_value};
 use crate::pack::pack_valid;
@@ -735,6 +735,13 @@ pub fn parameter_fill(name: &str) -> Option<f64> {
         .map(Parameter::missing)
 }
 
+/// Only allocated during the perturbations of one long curve.
+#[derive(Debug, Default)]
+struct DeltaScratch {
+    areas: DeltaAreas,
+    windows: terminal::DeltaWindows,
+}
+
 /// The row buffers of the analysis, long enough for the widest row of a batch.
 ///
 /// One set per worker, reused by every row: the kernel allocates per batch and not per row.
@@ -743,6 +750,7 @@ pub fn parameter_fill(name: &str) -> Option<f64> {
 /// trapping when it does not fit).
 #[derive(Debug)]
 pub(crate) struct Scratch {
+    delta: Option<Box<DeltaScratch>>,
     /// The times of the row, shifted onto the dose.
     time: Vec<f64>,
     /// The values of the row, as the rules for the values below the limit left them.
@@ -775,10 +783,16 @@ pub(crate) struct Scratch {
 }
 
 impl Scratch {
+    /// Each row has its own grid and dose. Never resume across rows.
+    pub(crate) fn begin_delta_row(&mut self) {
+        self.delta = Some(Box::default());
+    }
+
     /// Buffers for a row of `n_time` points.
     pub(crate) fn new(n_time: usize) -> Self {
         let width = n_time.saturating_add(1);
         Self {
+            delta: None,
             time: vec![f64::NAN; n_time],
             value: vec![f64::NAN; n_time],
             in_curve: vec![false; n_time],
@@ -859,6 +873,7 @@ pub(crate) fn compute_row(
 ) -> RowParameters {
     let mut out = RowParameters::EMPTY;
     let Scratch {
+        delta,
         time,
         value,
         in_curve,
@@ -973,12 +988,21 @@ pub(crate) fn compute_row(
     let c_area = &c_area[..n_area];
 
     // 11. the areas, over the row which carries the inserted point
-    let to_last = trapezoid_until(t_area, c_area, out.tlast, options.auc_method);
+    let mut delta = delta.as_deref_mut().filter(|_| input.single_dose);
+    let (to_last, over_all) = if let Some(state) = delta.as_deref_mut() {
+        state
+            .areas
+            .update(t_area, c_area, out.tlast, options.auc_method)
+    } else {
+        (
+            trapezoid_until(t_area, c_area, out.tlast, options.auc_method),
+            trapezoid(t_area, c_area, options.auc_method),
+        )
+    };
     if has_data && last.is_some() {
         out.auc_last = to_last.auc;
         out.aumc_last = to_last.aumc;
     }
-    let over_all = trapezoid(t_area, c_area, options.auc_method);
     if has_data {
         out.auc_all = over_all.auc;
         out.aumc_all = over_all.aumc;
@@ -992,7 +1016,22 @@ pub(crate) fn compute_row(
         imax,
         permitted,
     };
-    let fit = regress(input, options, &packed, &time[..columns], &value[..columns]);
+    // A dense row keeps the same times in every perturbation. Sparse,
+    // manual and restricted windows retain the general regression path.
+    let fit = if let Some(state) = delta
+        && input.window.is_none()
+        && options.terminal.method != TerminalMethod::Manual
+        && n_valid == tp.len()
+        && has_data
+        && permitted.iter().all(|&ok| ok)
+        && cp.iter().all(|&v| v > 0.0 && v.is_finite())
+    {
+        state
+            .windows
+            .fit(tp, cp, permitted, imax, &options.terminal)
+    } else {
+        regress(input, options, &packed, &time[..columns], &value[..columns])
+    };
     if let Some(table) = candidates {
         // the table is of the rule's own candidates and of the whole regressable row: neither
         // a window of the sample nor the manual mask narrows it (`terminal_fit` of terminal.py,
@@ -2427,6 +2466,61 @@ pub(crate) mod tests {
         };
         let mut scratch = Scratch::new(times.len());
         compute_row(&input, &linear(), &mut scratch, None)
+    }
+
+    #[test]
+    fn long_delta_perturbations_match_full_analysis_bit_for_bit() {
+        let times: Vec<_> = (1..=96).map(|i| f64::from(i) / 4.0).collect();
+        let base: Vec<_> = times.iter().map(|t| 50.0 * (-0.1 * t).exp()).collect();
+        let mut full = Scratch::new(times.len());
+        let mut incremental = Scratch::new(times.len());
+        for method in [AucMethod::Linear, AucMethod::Log, AucMethod::LinearLog] {
+            let options = NcaOptions {
+                auc_method: method,
+                ..NcaOptions::default()
+            };
+            incremental.begin_delta_row();
+            for i in 0..times.len() {
+                let mut values = base.clone();
+                // Include changes to the first point, peak, eligibility,
+                // packed length, last measurable point and inserted bolus.
+                values[i] = match i {
+                    9 => 80.0,
+                    16 => 0.0,
+                    23 | 95 => f64::NAN,
+                    _ => values[i] * 1.01,
+                };
+                let input = RowInput {
+                    times: &times,
+                    values: &values,
+                    dose: ReferenceDose {
+                        amount: 100.0,
+                        time: 0.0,
+                        duration: None,
+                    },
+                    route: Some(Route::IvBolus),
+                    has_dose: true,
+                    single_dose: true,
+                    lloq: None,
+                    window: None,
+                    manual: None,
+                    dose_times: &[],
+                    dose_amounts: &[],
+                };
+                let a = compute_row(&input, &options, &mut full, None);
+                let b = compute_row(&input, &options, &mut incremental, None);
+                assert_eq!(a.flags, b.flags);
+                for parameter in PARAMETERS {
+                    let read = parameter.read;
+                    assert_eq!(
+                        read(&a).to_bits(),
+                        read(&b).to_bits(),
+                        "{method:?} at {i}: {}",
+                        parameter.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

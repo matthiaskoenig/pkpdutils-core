@@ -75,26 +75,85 @@ fn sum_segments(t: &[f64], c: &[f64], method: AucMethod, keep: impl Fn(f64) -> b
         if !keep(t2) {
             continue;
         }
-        let dt = t2 - t1;
-        // `c1 > 0.0` is false for a NaN, so neither value can be NaN at the comparison.
-        let positive = c1 > 0.0 && c2 > 0.0 && c1 != c2;
-        let use_log = match method {
-            AucMethod::Linear => false,
-            // "linear up, log down": down is strictly the later value below the earlier one
-            AucMethod::LinearLog => positive && c2 < c1,
-            AucMethod::Log => positive,
-        };
-        if use_log {
-            let log_ratio = (c1 / c2).ln();
-            auc += (c1 - c2) / log_ratio * dt;
-            aumc += dt * (t1 * c1 - t2 * c2) / log_ratio
-                + dt * dt * (c1 - c2) / (log_ratio * log_ratio);
-        } else {
-            auc += midpoint(c1, c2) * dt;
-            aumc += midpoint(t1 * c1, t2 * c2) * dt;
-        }
+        let area = segment(t1, t2, c1, c2, method);
+        auc += area.auc;
+        aumc += area.aumc;
     }
     Areas { auc, aumc }
+}
+
+fn segment(t1: f64, t2: f64, c1: f64, c2: f64, method: AucMethod) -> Areas {
+    let dt = t2 - t1;
+    // `c1 > 0.0` is false for a NaN, so neither value can be NaN at the comparison.
+    let positive = c1 > 0.0 && c2 > 0.0 && c1 != c2;
+    let use_log = match method {
+        AucMethod::Linear => false,
+        // "linear up, log down": down is strictly the later value below the earlier one
+        AucMethod::LinearLog => positive && c2 < c1,
+        AucMethod::Log => positive,
+    };
+    if use_log {
+        let log_ratio = (c1 / c2).ln();
+        let auc = (c1 - c2) / log_ratio * dt;
+        let aumc =
+            dt * (t1 * c1 - t2 * c2) / log_ratio + dt * dt * (c1 - c2) / (log_ratio * log_ratio);
+        Areas { auc, aumc }
+    } else {
+        let auc = midpoint(c1, c2) * dt;
+        let aumc = midpoint(t1 * c1, t2 * c2) * dt;
+        Areas { auc, aumc }
+    }
+}
+
+/// Consecutive perturbations usually change only two neighboring segments.
+/// Compare actual packed endpoints, including inserted doses. Sum the
+/// contributions in the original order to preserve rounding and masks.
+#[derive(Debug, Default)]
+pub(crate) struct DeltaAreas {
+    endpoints: Vec<(u64, u64)>,
+    segments: Vec<Areas>,
+}
+
+impl DeltaAreas {
+    pub(crate) fn update(
+        &mut self,
+        t: &[f64],
+        c: &[f64],
+        end: f64,
+        method: AucMethod,
+    ) -> (Areas, Areas) {
+        let n = t.len().min(c.len());
+        let zero = Areas {
+            auc: 0.0,
+            aumc: 0.0,
+        };
+        let (mut last, mut all) = (zero, zero);
+        let old_len = self.endpoints.len();
+        self.endpoints.resize(n, (0, 0));
+        self.segments.resize(n.saturating_sub(1), zero);
+        let mut previous_changed = false;
+        for i in 0..n {
+            let point = (t[i].to_bits(), c[i].to_bits());
+            let changed = i >= old_len || self.endpoints[i] != point;
+            if changed {
+                self.endpoints[i] = point;
+            }
+            if i > 0 {
+                let area = &mut self.segments[i - 1];
+                if changed || previous_changed {
+                    *area = segment(t[i - 1], t[i], c[i - 1], c[i], method);
+                }
+                all.auc += area.auc;
+                all.aumc += area.aumc;
+                if t[i] <= end {
+                    last.auc += area.auc;
+                    last.aumc += area.aumc;
+                }
+            }
+            previous_changed = changed;
+        }
+        (last, all)
+    }
 }
 
 /// Half a sum, avoiding an overflow while preserving the rounding of a subnormal.

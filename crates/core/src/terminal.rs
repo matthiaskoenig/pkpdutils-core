@@ -75,7 +75,7 @@ impl WindowStats {
 }
 
 /// The suffix sums one window's statistics are closed-form expressions of.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Sums {
     /// The points of the window, as a count of ones.
     n: f64,
@@ -120,7 +120,21 @@ pub(crate) fn window_statistics(
     if columns == 0 {
         return;
     }
-    let valid = &regressable[..columns];
+    fill_windows(t, y, &regressable[..columns], out, &mut [], columns);
+}
+
+/// Resume the reverse sum at the first unchanged suffix, when available.
+/// A retry shifts the origin of every window, invalidating all saved sums.
+fn fill_windows(
+    t: &[f64],
+    y: &[f64],
+    valid: &[bool],
+    out: &mut [WindowStats],
+    suffixes: &mut [Sums],
+    changed: usize,
+) -> bool {
+    let columns = valid.len();
+
     let first = valid.iter().position(|&p| p).unwrap_or(0);
     // Keep established results for well-conditioned rows. If the estimated
     // rounding floor consumes more than half the significant digits of a
@@ -128,17 +142,11 @@ pub(crate) fn window_statistics(
     'retry: for origin in [first, valid.iter().rposition(|&p| p).unwrap_or(first)] {
         let x_origin = t[origin];
         let y_origin = y[origin];
-        let mut sums = Sums {
-            n: 0.0,
-            sx: 0.0,
-            sy: 0.0,
-            sxx: 0.0,
-            sxy: 0.0,
-            syy: 0.0,
-        };
-        // backwards, which is the summation order of `cumsum(a[::-1])[::-1]`
-        for s in (0..columns).rev() {
-            let (x0, y0) = if regressable[s] {
+        let end = if origin == first { changed } else { columns };
+        let mut sums = suffixes.get(end).copied().unwrap_or_default();
+        // Preserve the summation order of `cumsum(a[::-1])[::-1]`.
+        for s in (0..end).rev() {
+            let (x0, y0) = if valid[s] {
                 sums.n += 1.0;
                 (t[s] - x_origin, y[s] - y_origin)
             } else {
@@ -157,10 +165,14 @@ pub(crate) fn window_statistics(
                     continue 'retry;
                 }
             }
+            if let Some(slot) = suffixes.get_mut(s) {
+                *slot = sums;
+            }
             out[s] = window_of(sums, x_origin, y_origin);
         }
-        break;
+        return origin == first;
     }
+    false
 }
 
 /// The regression of the window the suffix sums describe.
@@ -294,29 +306,91 @@ pub(crate) fn terminal_fit(
     }
     let (t, c) = (&t[..columns], &c[..columns]);
     let (points, stats) = row_statistics(t, c, n_valid, regressable);
+    select_fit(t, c, n_valid, &points, &stats, tmax_idx, phase)
+}
+
+/// Scratch for a dense single-dose curve with fixed sampling times.
+/// Only positive, fully regressable rows take this path. The peak and
+/// winning window are selected afresh for every perturbation.
+#[derive(Debug, Default)]
+pub(crate) struct DeltaWindows {
+    concentrations: Vec<f64>,
+    logs: Vec<f64>,
+    stats: Vec<WindowStats>,
+    suffixes: Vec<Sums>,
+    reusable: bool,
+}
+
+impl DeltaWindows {
+    pub(crate) fn fit(
+        &mut self,
+        t: &[f64],
+        c: &[f64],
+        points: &[bool],
+        imax: usize,
+        phase: &TerminalPhase,
+    ) -> TerminalFit {
+        let n = c.len();
+        let mut changed = if self.reusable && self.concentrations.first() == c.first() {
+            0
+        } else {
+            n
+        };
+        self.concentrations.resize(n, f64::NAN);
+        self.logs.resize(n, 0.0);
+        self.stats.resize(n, WindowStats::NONE);
+        self.suffixes.resize(n, Sums::default());
+        for (i, &value) in c.iter().enumerate() {
+            if self.concentrations[i] != value {
+                self.concentrations[i] = value;
+                self.logs[i] = value.ln();
+                changed = changed.max(i + 1);
+            }
+        }
+        self.reusable = fill_windows(
+            t,
+            &self.logs,
+            points,
+            &mut self.stats,
+            &mut self.suffixes,
+            changed,
+        );
+        select_fit(t, c, n, points, &self.stats, imax, phase)
+    }
+}
+
+fn select_fit(
+    t: &[f64],
+    c: &[f64],
+    n_valid: usize,
+    points: &[bool],
+    stats: &[WindowStats],
+    tmax_idx: usize,
+    phase: &TerminalPhase,
+) -> TerminalFit {
     let first_allowed = if phase.exclude_cmax {
         tmax_idx.saturating_add(1)
     } else {
         0
     };
-    let last = columns - 1;
+    let last = t.len() - 1;
     let chosen = match phase.method {
         // No slope test, no tie rule, no `first_allowed`: the mask is the window. The start
         // mirrors `_fit_selected`, where it cannot be told from a plain 0, since `collect`
         // snaps forward over the very mask this reads; the mirror stays so the two agree
         // whatever `collect` does later.
-        TerminalMethod::Manual => chosen_from(&points),
-        TerminalMethod::BestFit => best_fit(&stats, first_allowed, phase),
-        TerminalMethod::LastN => last_n(&stats, first_allowed, last, phase),
+        TerminalMethod::Manual => chosen_from(points),
+        TerminalMethod::BestFit => best_fit(stats, first_allowed, phase),
+        TerminalMethod::LastN => last_n(stats, first_allowed, last, phase),
         // always after the maximum, whatever `exclude_cmax` says
         TerminalMethod::AllAfterTmax => {
             let after = tmax_idx.saturating_add(1);
-            with_slope_test(&stats, after.min(last), after < n_valid, phase)
+            with_slope_test(stats, after.min(last), after < n_valid, phase)
         }
     };
-    let mut fit = collect(t, &stats, &points, chosen, phase);
+    let mut fit = collect(t, stats, points, chosen, phase);
     if let Some(threshold) = phase.relative_warning {
-        fit.flags |= low_concentration(t, c, n_valid, &points, &fit, threshold);
+        fit.flags |= low_concentration(t, c, n_valid, points, &fit, threshold);
     }
     fit
 }

@@ -385,15 +385,8 @@ pub(crate) fn reduce_replicates(
     out
 }
 
-/// The draws one block of the bootstrap holds at once, 1 Mi values and so 8 MB.
-///
-/// The replicates of a whole batch are `n_rows * n_boot * n_time` values - 96 MB for a thousand
-/// group curves of twelve points at a thousand replicates - so the rows are cut into blocks and
-/// only the draws, the replicate rows and the parameters of one block exist at once, as python
-/// does it (`bootstrap` of `uncertainty.py`). A block is a number of rows and never a part of a
-/// row, so the draws of a block are the draws of those rows in an unblocked run: every draw is
-/// asked for by its index in the whole batch ([`Draws`]), which is what makes the blocking
-/// invisible in the answer rather than merely harmless.
+/// Bound the replicate columns kept for reduction. The draws themselves
+/// only live for a small tile of one row on the worker that analyzes it.
 const BLOCK_DRAWS: usize = 1 << 20;
 
 /// How many rows one block holds, at least one however large a row is.
@@ -488,96 +481,64 @@ fn resolve_spread(
     }
 }
 
-/// What one call of [`resample_values`] draws and where in the stream it starts.
-///
-/// The fields are the batch's and not the block's, `first_index` apart: a block of rows draws
-/// the numbers the whole batch would, and the index is what says which rows it holds.
-struct Resampling {
-    /// The points of a row.
-    n_time: usize,
-    /// The replicates of a row.
-    n_boot: usize,
-    /// The seed of the whole batch.
-    seed: u64,
-    /// The distribution the points are drawn from.
-    distribution: BootstrapDistribution,
-    /// Whether a normal draw below zero is held at zero.
-    clip_at_zero: bool,
-    /// The flat draw index of the first point of the first row of the block, in the C order of
-    /// `(n_rows, n_boot, n_time)` of the whole batch.
-    first_index: u64,
+/// Transformation of one indexed standard normal. Even a constant point
+/// consumes its draw, so masking a point cannot shift the stream.
+#[derive(Clone, Copy)]
+enum Sampling {
+    Constant(f64),
+    Normal(f64, f64),
+    Lognormal(f64, f64),
 }
 
-/// The replicates of every point of a block of rows, `(rows, n_boot, n_time)` row major.
-///
-/// The port of `resample_values` of `uncertainty.py`. Every point is drawn around its own mean
-/// with its own spread, and a point whose spread is not usable - missing, zero, negative, or a
-/// mean which is not finite - is its mean in every replicate. It **still consumes its draw**:
-/// the draws are a function of the index and not of the data, so a point which is masked here
-/// cannot shift the draws of the points after it.
-///
-/// `clip_at_zero` holds normal draws at zero, which is right for a concentration and wrong for
-/// an effect; the log-normal shaping needs no clip, since it draws a positive value by
-/// construction, and leaves a point whose mean is not positive at its mean.
-///
-/// # Arguments
-///
-/// * `values` - the means, `rows * n_time`
-/// * `spread` - the spread of every mean, same layout
-/// * `spec` - the shape of the draws and where in the stream they start
-fn resample_values(values: &[f64], spread: &[f64], spec: &Resampling) -> Vec<f64> {
-    let &Resampling {
-        n_time,
-        n_boot,
-        seed,
-        distribution,
-        clip_at_zero,
-        first_index,
-    } = spec;
-    let rows = values.len().checked_div(n_time).unwrap_or(0);
-    let draws = Draws::new(seed);
-    let mut out = vec![0.0f64; rows * n_boot * n_time];
-    if out.is_empty() {
-        return out;
-    }
-    let mut z = vec![0.0f64; n_boot * n_time];
-    for row in 0..rows {
-        let start = first_index + (row as u64) * (n_boot as u64) * (n_time as u64);
-        draws.normals_into(start, &mut z);
-        for time in 0..n_time {
-            let mean = values[row * n_time + time];
-            let s = spread[row * n_time + time];
-            let usable = s.is_finite() && s > 0.0 && mean.is_finite();
-            // the log-normal moments of the point, which are the same for all its replicates
-            let (mu, sigma) = if usable && distribution == BootstrapDistribution::Lognormal {
+fn sampling_points(
+    values: &[f64],
+    spread: &[f64],
+    distribution: BootstrapDistribution,
+) -> Vec<Sampling> {
+    values
+        .iter()
+        .zip(spread)
+        .map(|(&mean, &s)| {
+            if !(s.is_finite() && s > 0.0 && mean.is_finite()) {
+                Sampling::Constant(mean)
+            } else if distribution == BootstrapDistribution::Normal {
+                Sampling::Normal(mean, s)
+            } else if mean > 0.0 {
                 let log_mean = mean.ln();
                 let sigma2 = log_add_exp_zero(2.0 * (s.ln() - log_mean));
-                (log_mean - sigma2 / 2.0, sigma2.sqrt())
+                Sampling::Lognormal(log_mean - sigma2 / 2.0, sigma2.sqrt())
             } else {
-                (f64::NAN, f64::NAN)
-            };
-            for replicate in 0..n_boot {
-                let value = if !usable {
-                    mean
-                } else if distribution == BootstrapDistribution::Lognormal {
-                    if mean > 0.0 {
-                        (mu + sigma * z[replicate * n_time + time]).exp()
-                    } else {
-                        mean
-                    }
-                } else {
-                    let normal = mean + s * z[replicate * n_time + time];
+                Sampling::Constant(mean)
+            }
+        })
+        .collect()
+}
+
+/// Draw a contiguous range of replicates of a single curve, in place.
+fn resample_values(
+    points: &[Sampling],
+    draws: &Draws,
+    first_index: u64,
+    clip_at_zero: bool,
+    out: &mut [f64],
+) {
+    draws.normals_into(first_index, out);
+    for values in out.chunks_exact_mut(points.len().max(1)) {
+        for (z, point) in values.iter_mut().zip(points) {
+            *z = match *point {
+                Sampling::Constant(value) => value,
+                Sampling::Normal(mean, s) => {
+                    let normal = mean + s * *z;
                     if clip_at_zero {
                         normal.max(0.0)
                     } else {
                         normal
                     }
-                };
-                out[(row * n_boot + replicate) * n_time + time] = value;
-            }
+                }
+                Sampling::Lognormal(mu, sigma) => (mu + sigma * *z).exp(),
+            };
         }
     }
-    out
 }
 
 /// One parameter whose replicates are reduced.
@@ -699,36 +660,51 @@ where
     while start < n_rows {
         let stop = (start + block).min(n_rows);
         let rows = stop - start;
-        let draws = resample_values(
+        let points = sampling_points(
             &batch.values[start * n_time..stop * n_time],
             &spread[start * n_time..stop * n_time],
-            &Resampling {
-                n_time,
-                n_boot,
-                seed,
-                distribution: options.bootstrap_distribution,
-                clip_at_zero: options.kind == Kind::Concentration,
-                first_index: (start as u64) * (n_boot as u64) * (n_time as u64),
-            },
+            options.bootstrap_distribution,
         );
-        let analysed: Vec<RowParameters> =
-            rows_of(rows * n_boot, n_time, shards, |index, scratch| {
-                let row = start + index / n_boot.max(1);
-                let values = &draws[index * n_time..(index + 1) * n_time];
-                analyse(row, values, scratch)
-            });
-        let replicates: Vec<Replicates> = columns
+        let draws = Draws::new(seed);
+        // Keep about 32 KiB of draws per tile, splitting even a single
+        // group across workers. Shard boundaries never enter the RNG index.
+        let width = (4096 / n_time.max(1)).clamp(1, 128);
+        let tiles_per_row = n_boot.div_ceil(width);
+        let tiles = rows_of(rows * tiles_per_row, n_time, shards, |tile, scratch| {
+            let row = tile / tiles_per_row;
+            let first = tile % tiles_per_row * width;
+            let count = width.min(n_boot - first);
+            let mut values = vec![0.0; count * n_time];
+            resample_values(
+                &points[row * n_time..(row + 1) * n_time],
+                &draws,
+                ((start + row) as u64 * n_boot as u64 + first as u64) * n_time as u64,
+                options.kind == Kind::Concentration,
+                &mut values,
+            );
+            // Retain only columns consumed by the reduction. Each curve
+            // and its RowParameters can be discarded immediately.
+            let mut output = vec![0.0; columns.len() * count];
+            for i in 0..count {
+                let answer = analyse(start + row, &values[i * n_time..(i + 1) * n_time], scratch);
+                for (j, (_, read, factor)) in columns.iter().enumerate() {
+                    output[j * count + i] = read(&answer) * factor;
+                }
+            }
+            (count, output)
+        });
+        let mut replicates: Vec<Replicates> = columns
             .iter()
-            .map(|(column, read, factor)| Replicates {
+            .map(|(column, _, _)| Replicates {
                 name: column.name.clone(),
-                // a replicate comes out of the core in the unit the core computes in and the
-                // estimate of the column is in the unit the result reports
-                values: analysed
-                    .iter()
-                    .map(|replicate| read(replicate) * factor)
-                    .collect(),
+                values: Vec::with_capacity(rows * n_boot),
             })
             .collect();
+        for (count, tile) in tiles {
+            for (column, slice) in replicates.iter_mut().zip(tile.chunks_exact(count)) {
+                column.values.extend_from_slice(slice);
+            }
+        }
         let block_point: Vec<ParameterColumn> = columns
             .iter()
             .map(|(column, _, _)| ParameterColumn {
@@ -904,6 +880,10 @@ where
         let mut standard_error = vec![0.0f64; columns.len()];
         let mut window_changed = false;
         let mut any_usable = false;
+        // Avoid allocating suffix and segment buffers for short rows.
+        if n_time >= 64 {
+            scratch.begin_delta_row();
+        }
         let mut perturbed = values.to_vec();
         for time in 0..n_time {
             let value = values[time];
@@ -1281,6 +1261,35 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_tiles_keep_the_indexed_stream_across_shards() {
+        let batch = group_batch(3);
+        // Two full tiles plus a tail. A replicated row must start at its
+        // global draw offset even when it begins on a new worker.
+        for distribution in [
+            BootstrapDistribution::Normal,
+            BootstrapDistribution::Lognormal,
+        ] {
+            let options = NcaOptions {
+                uncertainty: Some(pkpdutils_abi::UncertaintyMethod::Bootstrap),
+                bootstrap_distribution: distribution,
+                ..boot_options(257, 812)
+            };
+            let serial = crate::analyze_batch_in_shards(&batch, &options, 1).unwrap();
+            let parallel = crate::analyze_batch_in_shards(&batch, &options, 5).unwrap();
+            assert_eq!(serial.parameters.len(), parallel.parameters.len());
+            for (a, b) in serial.parameters.iter().zip(&parallel.parameters) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(
+                    a.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "{}",
+                    a.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_block_size_changes_no_number() {
         // the draws are asked for by their index in the whole batch, so a run which materializes
         // one row at a time and a run which materializes all five give the same bits; a
@@ -1425,17 +1434,13 @@ mod tests {
         // `resample_values` does with them
         let values = [5.0, 0.0, -2.0, 7.0];
         let spread = [0.5, 0.5, 0.5, 0.5];
-        let draws = resample_values(
-            &values,
-            &spread,
-            &Resampling {
-                n_time: 4,
-                n_boot: 8,
-                seed: 11,
-                distribution: BootstrapDistribution::Lognormal,
-                clip_at_zero: true,
-                first_index: 0,
-            },
+        let mut draws = vec![0.0; 4 * 8];
+        resample_values(
+            &sampling_points(&values, &spread, BootstrapDistribution::Lognormal),
+            &Draws::new(11),
+            0,
+            true,
+            &mut draws,
         );
         for replicate in 0..8 {
             assert_eq!(draws[replicate * 4 + 1], 0.0, "the zero point");
@@ -1444,31 +1449,23 @@ mod tests {
             assert_ne!(draws[replicate * 4], 5.0, "and is not the mean");
         }
         // a normal draw of the same points is shaped around them, negative mean and all
-        let normal = resample_values(
-            &values,
-            &spread,
-            &Resampling {
-                n_time: 4,
-                n_boot: 8,
-                seed: 11,
-                distribution: BootstrapDistribution::Normal,
-                clip_at_zero: false,
-                first_index: 0,
-            },
+        let mut normal = vec![0.0; 4 * 8];
+        resample_values(
+            &sampling_points(&values, &spread, BootstrapDistribution::Normal),
+            &Draws::new(11),
+            0,
+            false,
+            &mut normal,
         );
         assert!(normal.iter().any(|value| *value < 0.0), "{normal:?}");
         // and a concentration clips at zero instead
-        let clipped = resample_values(
-            &values,
-            &spread,
-            &Resampling {
-                n_time: 4,
-                n_boot: 8,
-                seed: 11,
-                distribution: BootstrapDistribution::Normal,
-                clip_at_zero: true,
-                first_index: 0,
-            },
+        let mut clipped = vec![0.0; 4 * 8];
+        resample_values(
+            &sampling_points(&values, &spread, BootstrapDistribution::Normal),
+            &Draws::new(11),
+            0,
+            true,
+            &mut clipped,
         );
         assert!(clipped.iter().all(|value| *value >= -2.0));
         assert!(
@@ -1490,17 +1487,13 @@ mod tests {
             (s / mean).powi(2).is_infinite(),
             "the square has to overflow"
         );
-        let draws = resample_values(
-            &[mean],
-            &[s],
-            &Resampling {
-                n_time: 1,
-                n_boot: 16,
-                seed: 5,
-                distribution: BootstrapDistribution::Lognormal,
-                clip_at_zero: true,
-                first_index: 0,
-            },
+        let mut draws = vec![0.0; 16];
+        resample_values(
+            &sampling_points(&[mean], &[s], BootstrapDistribution::Lognormal),
+            &Draws::new(5),
+            0,
+            true,
+            &mut draws,
         );
         assert!(
             draws.iter().all(|value| value.is_finite() && *value > 0.0),
