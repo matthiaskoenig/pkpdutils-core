@@ -24,6 +24,7 @@ pub(crate) fn about() -> Option<Aligned> {
     let header = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "output_format": OUTPUT_FORMAT,
+        "binary_request": "PKB1",
         "contracts": {
             "analysis": pkpdutils_abi::ANALYSIS_CONTRACT,
             "batch": pkpdutils_abi::BATCH_CONTRACT,

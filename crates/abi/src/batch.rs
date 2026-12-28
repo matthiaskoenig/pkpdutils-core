@@ -544,6 +544,79 @@ struct BatchWire {
     coords: Vec<SampleCoordinate>,
 }
 
+/// Metadata for a PKB1 request. Each present numeric array in the JSON
+/// header is empty. Its actual length follows from the validated shape.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinaryAnalysisHeader {
+    contract: String,
+    batch: BatchWire,
+    options: crate::NcaOptions,
+}
+
+impl BinaryAnalysisHeader {
+    /// Decode the little-endian payload in time, sample, and dose order.
+    /// Each array is copied once into the owned storage of the batch.
+    ///
+    /// # Errors
+    ///
+    /// Reject foreign contracts, embedded numbers, invalid shapes, truncated
+    /// or trailing data, and anything rejected by the JSON batch validator.
+    pub fn decode(self, mut payload: &[u8]) -> Result<crate::AnalysisRequest, String> {
+        check_contract(&self.contract, crate::ANALYSIS_CONTRACT).map_err(|e| e.to_string())?;
+        let mut batch = self.batch;
+        let n = checked_product(&batch.sample_shape).ok_or("sample_shape overflows")?;
+        let points = expected_len("times", n, batch.n_time)?;
+        let doses = expected_len("dose_amount", n, batch.max_doses)?;
+        let mut read = |field: &mut Vec<f64>, count: usize| -> Result<(), String> {
+            if !field.is_empty() {
+                return Err("binary arrays must be empty in the header".into());
+            }
+            let bytes = count
+                .checked_mul(8)
+                .ok_or("binary array length overflows")?;
+            let (block, rest) = payload
+                .split_at_checked(bytes)
+                .ok_or("truncated binary array")?;
+            payload = rest;
+            *field = block
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| f64::from_le_bytes(b))
+                .collect();
+            Ok(())
+        };
+        read(&mut batch.times, points)?;
+        read(&mut batch.values, points)?;
+        for field in [
+            &mut batch.sd,
+            &mut batch.se,
+            &mut batch.n,
+            &mut batch.nominal_time,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            read(field, points)?;
+        }
+        if let Some(lloq) = &mut batch.lloq {
+            read(lloq, n)?;
+        }
+        read(&mut batch.dose_amount, doses)?;
+        read(&mut batch.dose_time, doses)?;
+        read(&mut batch.dose_duration, doses)?;
+        if !payload.is_empty() {
+            return Err("trailing binary data".into());
+        }
+        Ok(crate::AnalysisRequest {
+            contract: self.contract,
+            batch: batch.try_into()?,
+            options: self.options,
+        })
+    }
+}
+
 impl From<Batch> for BatchWire {
     fn from(b: Batch) -> Self {
         Self {

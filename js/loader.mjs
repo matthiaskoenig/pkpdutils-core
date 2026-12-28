@@ -57,6 +57,76 @@ export class RefusedError extends KernelError {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+// Order is part of PKB1. Optional fields absent in the header take no space.
+export const TIME_ARRAYS = Object.freeze(["times", "values", "sd", "se", "n", "nominal_time"]);
+export const DOSE_ARRAYS = Object.freeze(["dose_amount", "dose_time", "dose_duration"]);
+const REQUIRED = ["times", "values", ...DOSE_ARRAYS];
+const NUMERIC = [...TIME_ARRAYS, "lloq", ...DOSE_ARRAYS];
+
+/** Leave small hand-written requests on the original JSON path. */
+export function useBinary(batch) {
+  return batch?.times?.length >= 4096 || NUMERIC.some((name) => batch?.[name] instanceof Float64Array);
+}
+
+/**
+ * Encode an analysis/1 object into an independent, transferable PKB1 request.
+ * The pool supplies sliced metadata and a range into the original numeric arrays.
+ */
+export function encodeAnalysis(request, range) {
+  const batch = { ...request.batch };
+  if (!Array.isArray(batch.sample_shape)) {
+    throw new KernelError("malformed", "expected sample_shape");
+  }
+  const rows = batch.sample_shape.reduce((n, size) => n * size, 1);
+  const total = range?.total ?? rows;
+  const first = range?.first ?? 0;
+  if (![first, rows, total].every(Number.isSafeInteger) || first < 0 || rows < 0 || first + rows > total) {
+    throw new KernelError("malformed", "invalid row range");
+  }
+  const blocks = [];
+  let count = 0;
+  for (const name of NUMERIC) {
+    const values = batch[name];
+    if (values == null && !REQUIRED.includes(name)) continue;
+    const width = name === "lloq" ? 1 : DOSE_ARRAYS.includes(name) ? batch.max_doses : batch.n_time;
+    if (!(Array.isArray(values) || values instanceof Float64Array) || values.length !== total * width) {
+      throw new KernelError("malformed", `invalid ${name} array, expected ${total * width} values`);
+    }
+    blocks.push({ values, from: first * width, to: (first + rows) * width });
+    count += rows * width;
+    batch[name] = [];
+  }
+  const header = encoder.encode(JSON.stringify({ ...request, batch }));
+  const start = 8 + Math.ceil(header.length / 8) * 8;
+  const length = start + count * 8;
+  if (length > 0x7fff_ffff) {
+    throw new KernelError("malformed", "PKB1 request exceeds the maximum Rust allocation");
+  }
+  const bytes = new Uint8Array(length);
+  bytes.set([80, 75, 66, 49]); // PKB1
+  new DataView(bytes.buffer).setUint32(4, header.length, true);
+  bytes.set(header, 8);
+  const payload = new Float64Array(bytes.buffer, start);
+  let at = 0;
+  for (const { values, from, to } of blocks) {
+    if (values instanceof Float64Array) {
+      payload.set(values.subarray(from, to), at);
+      at += to - from;
+      continue;
+    }
+    for (let i = from; i < to; i++) {
+      const value = values[i];
+      if (typeof value === "number") payload[at++] = value;
+      else if (value === "NaN") payload[at++] = NaN;
+      else if (value === "inf") payload[at++] = Infinity;
+      else if (value === "-inf") payload[at++] = -Infinity;
+      else throw new KernelError("malformed", "invalid numeric value in PKB1 request");
+    }
+  }
+  return bytes;
+}
+
+
 /**
  * Read one output of the module, the layout of `crates/wasm/src/output.rs`.
  *
@@ -144,7 +214,7 @@ function answerOf(header, values) {
  * @param {{module: WebAssembly.Module | BufferSource, expectFormat?: number}} options the
  *   compiled module or its bytes, and the output layout the caller expects (`OUTPUT_FORMAT` by
  *   default; `null` accepts whatever the module reports)
- * @returns {Promise<{about: object, analyze: (request: object | string) => object, summarize: (request: object | string) => object, memory: WebAssembly.Memory, instance: WebAssembly.Instance}>}
+ * @returns {Promise<{about: object, analyze: (request: object | string | Uint8Array) => object, summarize: (request: object | string) => object, memory: WebAssembly.Memory, instance: WebAssembly.Instance}>}
  */
 export async function createRuntime({ module, expectFormat = OUTPUT_FORMAT }) {
   const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
@@ -185,7 +255,12 @@ export async function createRuntime({ module, expectFormat = OUTPUT_FORMAT }) {
         `this instance trapped and answers nothing more (${dead.message})`,
       );
     }
-    const bytes = encoder.encode(typeof request === "string" ? request : JSON.stringify(request));
+    const bytes = request instanceof Uint8Array
+      ? request
+      : encoder.encode(typeof request === "string" ? request : JSON.stringify(request));
+    if (bytes.length > 0x7fff_ffff) {
+      throw new KernelError("malformed", "request exceeds the maximum Rust allocation");
+    }
     const ptr = unsigned(exports.pkpd_alloc(bytes.length));
     if (ptr === 0 && bytes.length > 0) {
       throw new KernelError(
@@ -234,11 +309,13 @@ export async function createRuntime({ module, expectFormat = OUTPUT_FORMAT }) {
     /**
      * Analyse a batch of timecourses.
      *
-     * @param {object | string} request `{contract, batch, options}`, see the `analysis/1`
+     * @param {object | string | Uint8Array} request PKB1 bytes or `{contract, batch, options}`, see the `analysis/1`
      *   contract of `pkpdutils-abi`
      * @returns {object} the answer, with `column(name)` for every variable of the result
      */
-    analyze: (request) => call("pkpd_analyze", request),
+    analyze: (request) => call("pkpd_analyze",
+      about.binary_request === "PKB1" && useBinary(request?.batch) ? encodeAnalysis(request) : request,
+    ),
     /**
      * Reduce a parameter table over its samples.
      *

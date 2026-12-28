@@ -1,4 +1,4 @@
-//! The analysis of a batch: a JSON request in, the columns of a result out.
+//! The analysis of a batch: a JSON or PKB1 request in, the columns of a result out.
 
 use pkpdutils_abi::AnalysisResult;
 use pkpdutils_core::KernelError;
@@ -6,19 +6,34 @@ use serde_json::{Value, json};
 
 use crate::output::{Aligned, answer, error, kind_of, publish, read_request};
 
+/// PKB1, little-endian u32 header length, JSON, alignment padding, then f64 arrays.
+fn request_of(bytes: &[u8]) -> Result<pkpdutils_abi::AnalysisRequest, String> {
+    let Some(rest) = bytes.strip_prefix(b"PKB1") else {
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| format!("the request is no UTF-8: {e}"))?;
+        return serde_json::from_str(text).map_err(|e| e.to_string());
+    };
+    let (length, rest) = rest.split_first_chunk::<4>().ok_or("missing PKB1 length")?;
+    let len = u32::from_le_bytes(*length) as usize;
+    let header = rest.get(..len).ok_or("truncated PKB1 header")?;
+    let start = len
+        .checked_next_multiple_of(8)
+        .ok_or("PKB1 length overflows")?;
+    let payload = rest.get(start..).ok_or("missing PKB1 padding")?;
+    let header: pkpdutils_abi::batch::BinaryAnalysisHeader =
+        serde_json::from_slice(header).map_err(|e| e.to_string())?;
+    header.decode(payload)
+}
+
 /// Analyse a batch, the pure function every test and the export go through.
 ///
 /// The answer is the output of [`crate::output`]: a header which describes the result and
 /// carries everything of it which is not a number, and a payload of every numeric column in the
 /// order the header declares. An error of any kind is an error output and never a trap.
 pub(crate) fn analyze(request: &[u8]) -> Option<Aligned> {
-    let text = match std::str::from_utf8(request) {
-        Ok(text) => text,
-        Err(bad) => return error("malformed", &format!("the request is no UTF-8: {bad}")),
-    };
-    let request = match serde_json::from_str(text) {
+    let request = match request_of(request) {
         Ok(request) => request,
-        Err(bad) => return error("malformed", &bad.to_string()),
+        Err(bad) => return error("malformed", &bad),
     };
     match pkpdutils_core::analyze(&request) {
         Ok(result) => write(&result),
@@ -141,7 +156,7 @@ fn write(result: &AnalysisResult) -> Option<Aligned> {
     answer(&header, &parts)
 }
 
-/// Analyse a batch: a JSON request of `len` bytes at `ptr`, the answer in the output buffer.
+/// Analyse a batch: a JSON or PKB1 request of `len` bytes at `ptr`, the answer in the output buffer.
 ///
 /// # Safety
 ///

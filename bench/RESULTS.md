@@ -2,6 +2,27 @@
 
 The WebAssembly module of `pkpdutils-core` through the JavaScript host of `js/`, measured by `node js/bench.mjs` and, in a browser, by `js/bench.html`. The three shapes are rows of [`docs/benchmark.md`](https://github.com/matthiaskoenig/pkpdutils/blob/develop/docs/benchmark.md) of `pkpdutils`, so this table and the table of the native engines are read side by side: `small` is one curve of 12 points, `large` 100 000 curves of 12 points and `scan` 10 000 curves of 200 points.
 
+## Binary requests in Node
+
+The following measurements compare commit `4321911` with the binary request
+and direct column assembly changes together on 2026-12-28. Node v24.21.0 used
+eight workers. Each value is the best of three round medians, with three
+warmups and twenty measured calls per round. Run
+`node js/bench.mjs --shapes large,scan --json` to repeat the measurement.
+
+| Shape | Format | Encode (ms) | One instance including encoding (ms) | Pool (ms) |
+|---|---|---:|---:|---:|
+| 100 000 x 12 | JSON | 101.56 | 333.32 | 163.03 |
+| 100 000 x 12 | PKB1 | 10.83 | 124.33 | 57.58 |
+| 10 000 x 200 | JSON | 236.83 | 487.67 | 231.89 |
+| 10 000 x 200 | PKB1 | 17.80 | 117.84 | 32.82 |
+
+The pool transfers one packed buffer per shard. The encoding column measures
+packing alone. The total times also include changes in Rust allocation and
+assembly. Browser measurements below predate PKB1.
+
+## Original JSON measurements
+
 Neither table is a gate. A regression is read off this file, as the numbers of the host are read off that page; nothing in continuous integration times anything, because a number a cold shared runner produces is a number nobody can read back.
 
 The protocol is the one of `sbmlsim-core`: three warm up calls, then the median of twenty, three rounds, and the best round's median is reported.

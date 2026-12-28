@@ -709,9 +709,9 @@ mod tests {
 
     #[test]
     fn the_interval_variables_are_laid_out_sample_major() {
-        use crate::assemble::result_of;
+        use crate::assemble::{context_of, interval_variables};
         use crate::parameters::tests::{many, regimen};
-        use pkpdutils_abi::{NcaOptions, Route};
+        use pkpdutils_abi::Route;
 
         let times = [0.0, 1.0, 2.0, 3.0];
         let batch = regimen(
@@ -728,36 +728,23 @@ mod tests {
         let rows: Vec<_> = (0..2)
             .map(|i| {
                 let doses = [f64::from(i), 2.0 + f64::from(i), 4.0 + f64::from(i)];
-                crate::assemble::RowResult {
-                    route: Some(Route::Oral),
-                    dose_amount: 10.0,
-                    parameters: crate::parameters::RowParameters::EMPTY,
-                    intervals: {
-                        let mut v = Vec::new();
-                        interval_bounds(&doses, 3, Some(2.0), &mut v);
-                        v
-                    },
-                }
+                let mut v = Vec::new();
+                interval_bounds(&doses, 3, Some(2.0), &mut v);
+                v
             })
             .collect();
-        let result = result_of(&batch, &NcaOptions::default(), &rows, &[], None, None).unwrap();
+        let result = interval_variables(&batch, &rows, &context_of(&batch, None, None)).unwrap();
         let start = result
-            .point_variables
             .iter()
             .find(|v| v.name == "interval_start")
             .expect("the variable is emitted");
         assert_eq!((start.dim.as_str(), start.size), ("interval", 3));
         assert_eq!(start.values, [0.0, 2.0, 4.0, 1.0, 3.0, 5.0]);
         assert_eq!(start.values[3], 1.0, "sample 1 interval 0 sits at index 3");
-        let end = result
-            .point_variables
-            .iter()
-            .find(|v| v.name == "interval_end")
-            .unwrap();
+        let end = result.iter().find(|v| v.name == "interval_end").unwrap();
         assert_eq!(end.values[5], 7.0);
         assert_eq!(end.unit, "hour");
         let n = result
-            .point_variables
             .iter()
             .find(|v| v.name == "interval_n_points")
             .unwrap();
@@ -1375,7 +1362,7 @@ mod tests {
 
     #[test]
     fn interval_dose_is_emitted_only_for_a_batch_with_amounts() {
-        use crate::assemble::{RowResult, result_of};
+        use crate::assemble::{context_of, interval_variables};
         use crate::parameters::tests::{many, regimen};
 
         let times = [0.0, 1.0, 2.0, 3.0];
@@ -1385,18 +1372,11 @@ mod tests {
             let mut intervals = Vec::new();
             interval_bounds(&[0.0, 2.0], 2, Some(2.0), &mut intervals);
             fill_doses(&mut intervals, &[dose, dose]);
-            RowResult {
-                route: Some(Route::Oral),
-                dose_amount: dose,
-                parameters: crate::parameters::RowParameters::EMPTY,
-                intervals,
-            }
+            intervals
         };
         let emitted = |batch: &Batch| -> Vec<String> {
-            let rows = [row(10.0)];
-            let result = result_of(batch, &NcaOptions::default(), &rows, &[], None, None).unwrap();
-            result
-                .point_variables
+            interval_variables(batch, &[row(10.0)], &context_of(batch, None, None))
+                .unwrap()
                 .iter()
                 .map(|v| v.name.clone())
                 .collect()

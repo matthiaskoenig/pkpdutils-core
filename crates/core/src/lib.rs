@@ -54,7 +54,6 @@ pub use crate::shard::{SHARD_WORK_THRESHOLD, automatic_shards};
 use crate::assemble::{RowResult, resolved_uncertainty, result_of};
 use crate::dose::{ReferenceDose, dose_count, reference_dose};
 use crate::parameters::{RowInput, Scratch, compute_row};
-use crate::shard::rows_of;
 use crate::steady_state::compute_steady_state;
 use crate::terminal::Candidate;
 use crate::uncertainty::{bootstrap, delta};
@@ -219,8 +218,7 @@ pub fn analyze(request: &AnalysisRequest) -> Result<AnalysisResult, KernelError>
 /// string of the batch which the curated registry of this build cannot read (`week`, `U/l`), the
 /// one refusal which is decided while the result is assembled rather than before the rows run.
 pub fn analyze_batch(batch: &Batch, options: &NcaOptions) -> Result<AnalysisResult, KernelError> {
-    let shards = automatic_shards(batch.n_samples(), batch.n_time);
-    analyze_batch_in_shards(batch, options, shards)
+    analyze_with_plan(batch, options, None, None)
 }
 
 /// [`analyze_batch`] over a number of row shards the caller chooses.
@@ -229,10 +227,8 @@ pub fn analyze_batch(batch: &Batch, options: &NcaOptions) -> Result<AnalysisResu
 /// batch of more work than [`SHARD_WORK_THRESHOLD`] gets from [`automatic_shards`]. `0` and `1`
 /// are one shard, a count above the number of rows is one shard per row, and the shards run on
 /// the rayon pool with the `parallel` feature and one after the other in the calling thread
-/// without it. The count fixes the smallest stretch the pool may cut, `rows / shards` rows, so
-/// it is the most stretches the run can have and not the fewest: an idle pool splits them all,
-/// a busy one runs longer stretches on fewer threads, and a build without the feature runs the
-/// whole plan in the caller. Every shard reads the batch and writes its own rows, so the plan
+/// without it. Explicit counts also govern bootstrap replicates and delta
+/// calculations. Every shard reads the batch and writes its own rows, so the plan
 /// changes nothing about the result: it is the same bits for any count, which
 /// `the_parallel_and_the_serial_path_produce_the_same_bits` asserts.
 ///
@@ -251,22 +247,37 @@ pub fn analyze_batch_in_shards(
     options: &NcaOptions,
     shards: usize,
 ) -> Result<AnalysisResult, KernelError> {
+    analyze_with_plan(batch, options, Some(shards), None)
+}
+
+/// Analyse another batch using the previous result's parameter buffers.
+/// The shape, routes, units and options may change. The previous result is
+/// consumed even on error. Use `Some(1)` to run entirely in the caller.
+///
+/// # Errors
+///
+/// The same contract, shape and analysis errors as [`analyze_batch`].
+pub fn analyze_batch_reusing(
+    batch: &Batch,
+    options: &NcaOptions,
+    shards: Option<usize>,
+    previous: AnalysisResult,
+) -> Result<AnalysisResult, KernelError> {
+    analyze_with_plan(batch, options, shards, Some(previous))
+}
+
+fn analyze_with_plan(
+    batch: &Batch,
+    options: &NcaOptions,
+    plan: Option<usize>,
+    previous: Option<AnalysisResult>,
+) -> Result<AnalysisResult, KernelError> {
     check_contract(&batch.contract, BATCH_CONTRACT)?;
     batch.validate().map_err(KernelError::Batch)?;
     options.validate().map_err(KernelError::Options)?;
     refuse_what_is_not_carried(batch, options)?;
-    analyze_checked(batch, options, shards)
-}
-
-/// The analysis of a batch whose contract, shape, options and refusals are already checked.
-///
-/// This is everything [`analyze_batch_in_shards`] does after its checks, so that a test can run
-/// a batch on a chosen shard plan.
-fn analyze_checked(
-    batch: &Batch,
-    options: &NcaOptions,
-    shards: usize,
-) -> Result<AnalysisResult, KernelError> {
+    // Explicit plans apply to the point estimates and every uncertainty pass.
+    let shards_for = |rows| plan.unwrap_or_else(|| automatic_shards(rows, batch.n_time));
     let n_samples = batch.n_samples();
     let rows_of_batch = Rows {
         batch,
@@ -275,20 +286,7 @@ fn analyze_checked(
         windows: sample_windows(batch, options)?,
         has_dose: batch.max_doses > 0,
     };
-    // only an analysis of a single row reports the windows the selection could have chosen from
-    // (`candidate_variables` of `nca.py`), so only such a row is asked for them, and such a row
-    // is never a shard of a batch
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let rows = if options.terminal.keep_candidates && n_samples == 1 {
-        let mut scratch = Scratch::new(batch.n_time);
-        vec![rows_of_batch.row(0, &mut scratch, Some(&mut candidates))]
-    } else {
-        rows_of(n_samples, batch.n_time, shards, |row, scratch| {
-            rows_of_batch.row(row, scratch, None)
-        })
-    };
-
-    let mut result = result_of(batch, options, &rows, &candidates, None, None)?;
+    let mut result = result_of(&rows_of_batch, shards_for(n_samples), previous)?;
     // the uncertainty of a group curve is the analysis of `n_boot` replicates of every row,
     // which is why it runs here and not in an entry point of its own: a host gets it in the
     // call it already makes, a browser without a second round trip, and the engine gate of the
@@ -316,7 +314,7 @@ fn analyze_checked(
                 batch,
                 options,
                 &estimates,
-                automatic_shards(n_samples * options.n_boot as usize, batch.n_time),
+                shards_for(n_samples.saturating_mul(options.n_boot as usize)),
                 None,
                 analyse,
             )?;
@@ -328,7 +326,7 @@ fn analyze_checked(
                 batch,
                 options,
                 &estimates,
-                automatic_shards(n_samples * batch.n_time, batch.n_time),
+                shards_for(n_samples.saturating_mul(batch.n_time)),
                 analyse,
             )?;
             // the flags of the delta method join the flags of the analysis rather than replacing

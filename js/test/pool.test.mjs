@@ -456,3 +456,36 @@ test("the pool reports what the module is", async () => {
     pool.close();
   }
 });
+
+test("typed shards transfer independent buffers and leave the input reusable", async () => {
+  const input = batchRequest(9);
+  const expected = columnsOf(runtime.analyze(input));
+  const values = new Float64Array(input.batch.values.length + 1);
+  values.set(input.batch.values, 1);
+  input.batch.values = values.subarray(1);
+  input.batch.times = Float64Array.from(input.batch.times);
+  const pool = await createPool({ module: compiled, workers: 3 });
+  try {
+    assert.deepEqual(columnsOf(await pool.analyze(input)), expected);
+    assert.deepEqual(columnsOf(runtime.analyze(input)), expected);
+    assert.equal(values.byteLength, (9 * input.batch.n_time + 1) * 8);
+  } finally {
+    pool.close();
+  }
+});
+
+test("large array requests retain per-sample limits across uneven binary shards", async () => {
+  const input = batchRequest(457);
+  input.batch.lloq = Array.from({ length: 457 }, (_, row) => row % 2 ? 0.5 : 0.01);
+  const expected = runtime.analyze(JSON.stringify(input));
+  const pool = await createPool({ module: compiled, workers: 3 });
+  try {
+    const actual = await pool.analyze(input);
+    assert.deepEqual(columnsOf(actual), columnsOf(expected));
+    assert.deepEqual(actual.header.coords, expected.header.coords);
+    input.batch.values.push(0);
+    await assert.rejects(pool.analyze(input), (bad) => bad.kind === "malformed");
+  } finally {
+    pool.close();
+  }
+});

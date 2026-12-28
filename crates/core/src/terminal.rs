@@ -5,12 +5,12 @@
 //! WinNonlin NCA). Which points those are is what [`TerminalPhase`] decides, and all four rules
 //! read the same table: a window is a suffix of the packed row, from a start index to the last
 //! point of the row which may be regressed, and [`window_statistics`] fills in the regression of
-//! every one of them in a single backward pass over the suffix sums.
+//! every one of them in linear time using suffix sums.
 //!
 //! The arithmetic is `src/pkpdutils/nca/terminal.py` expression by expression, down to the order
 //! of the sums: they are accumulated from the last column towards the first, as the
 //! `numpy.cumsum` of the reversed row is, and they are taken around the first valid point of the
-//! row, which keeps the raw moments of a curve sampled at large times from cancelling. A
+//! row, switching to the last if a tail loses precision through cancellation. A
 //! rearranged formula drifts in the last places and the benchmark gate compares at a relative
 //! 1e-8.
 //!
@@ -39,14 +39,10 @@ pub(crate) const SPAN_MINIMUM: f64 = 2.0;
 /// depended on the platform: this kernel and the python core disagreed on a
 /// noise free curve, which the engine gate of `pkpdutils` caught.
 ///
-/// The floor is taken against the uncentred `syy` and not against `syy_c`,
-/// because every window of a row shares one origin, the row's first sample,
-/// so a short window late in the curve has `syy` and `sy * sy / n` both of
-/// the order of the whole drop of the curve while their difference is small.
-/// The multiple is 16 from measurement over 120 000 windows: the ratio
-/// `|ss_res| / (n * eps * syy)` reaches 1.20 for a noise free curve and stays
-/// above 1.9e+05 for a curve of 1 % noise from four samples up. It must stay
-/// identical to `pkpdutils.nca.terminal.RESIDUAL_FLOOR`.
+/// The rounding error scales with the operands of the subtraction. Fall back to the
+/// last valid point shared by every nonempty suffix as the origin so a large
+/// early drop cannot set the floor of a nearly flat tail. Keep the multiplier
+/// equal to `pkpdutils.nca.terminal.RESIDUAL_FLOOR`.
 pub(crate) const RESIDUAL_FLOOR: f64 = 16.0 * f64::EPSILON;
 
 /// The regression statistics of one window.
@@ -124,34 +120,46 @@ pub(crate) fn window_statistics(
     if columns == 0 {
         return;
     }
-    // The origin is the first valid point of the ROW, not of the window: the sums of a curve
-    // sampled around t = 1e8 cancel catastrophically without it. A row with no valid point at
-    // all takes its padding, which never reaches a result since every window of it is NaN.
-    let first = regressable[..columns].iter().position(|&p| p).unwrap_or(0);
-    let x_origin = t[first];
-    let y_origin = y[first];
-    let mut sums = Sums {
-        n: 0.0,
-        sx: 0.0,
-        sy: 0.0,
-        sxx: 0.0,
-        sxy: 0.0,
-        syy: 0.0,
-    };
-    // backwards, which is the summation order of `cumsum(a[::-1])[::-1]`
-    for s in (0..columns).rev() {
-        let (x0, y0) = if regressable[s] {
-            sums.n += 1.0;
-            (t[s] - x_origin, y[s] - y_origin)
-        } else {
-            (0.0, 0.0)
+    let valid = &regressable[..columns];
+    let first = valid.iter().position(|&p| p).unwrap_or(0);
+    // Keep established results for well-conditioned rows. If the estimated
+    // rounding floor consumes more than half the significant digits of a
+    // variance, restart at the last point shared by every nonempty suffix.
+    'retry: for origin in [first, valid.iter().rposition(|&p| p).unwrap_or(first)] {
+        let x_origin = t[origin];
+        let y_origin = y[origin];
+        let mut sums = Sums {
+            n: 0.0,
+            sx: 0.0,
+            sy: 0.0,
+            sxx: 0.0,
+            sxy: 0.0,
+            syy: 0.0,
         };
-        sums.sx += x0;
-        sums.sy += y0;
-        sums.sxx += x0 * x0;
-        sums.sxy += x0 * y0;
-        sums.syy += y0 * y0;
-        out[s] = window_of(sums, x_origin, y_origin);
+        // backwards, which is the summation order of `cumsum(a[::-1])[::-1]`
+        for s in (0..columns).rev() {
+            let (x0, y0) = if regressable[s] {
+                sums.n += 1.0;
+                (t[s] - x_origin, y[s] - y_origin)
+            } else {
+                (0.0, 0.0)
+            };
+            sums.sx += x0;
+            sums.sy += y0;
+            sums.sxx += x0 * x0;
+            sums.sxy += x0 * y0;
+            sums.syy += y0 * y0;
+            if origin == first && sums.n >= 3.0 {
+                let limit = RESIDUAL_FLOOR * sums.n / f64::EPSILON.sqrt();
+                if sums.sxx - sums.sx * sums.sx / sums.n < limit * sums.sxx
+                    || sums.syy - sums.sy * sums.sy / sums.n < limit * sums.syy
+                {
+                    continue 'retry;
+                }
+            }
+            out[s] = window_of(sums, x_origin, y_origin);
+        }
+        break;
     }
 }
 
@@ -686,9 +694,7 @@ mod tests {
         // nothing, and which half differed between this kernel and the python
         // core: the engine gate of `pkpdutils` failed on linux while passing
         // on the developer's machine for the same commit. Every window of the
-        // row is checked, because the floor is written against the uncentred
-        // `syy` precisely for the short ones late in the curve, whose sums
-        // carry the whole drop while their difference is small.
+        // row is checked, including the shortest windows near the end.
         let times = [0.25_f64, 0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0];
         let regressable = [true; 8];
         let mut out = [WindowStats::NONE; 8];
@@ -716,6 +722,22 @@ mod tests {
         }
         // columns 0 to 5 hold 8 down to 3 points, the last two are below three
         assert_eq!(checked, 512 * 6, "every window of every curve was examined");
+    }
+
+    #[test]
+    fn a_slow_tail_after_a_large_drop_is_not_a_perfect_fit() {
+        let t: Vec<f64> = (0..=4000).map(|i| f64::from(i) * 0.006).collect();
+        let valid = vec![true; t.len()];
+        let mut stats = vec![WindowStats::NONE; t.len()];
+        for factor in [1.0, 1e3, 1e6] {
+            let y: Vec<_> = t
+                .iter()
+                .map(|&x| (factor * (1e-5 * (-1.5 * x).exp() + 1e-8 * (-1e-5 * x).exp())).ln())
+                .collect();
+            window_statistics(&t, &y, &valid, &mut stats);
+            // Squared correlation of the centered time and log concentration.
+            assert!((stats[t.len() - 2257].r2 - 0.8713166178651947).abs() < 1e-10);
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@
  * samples, so `summarize` runs whole on one worker.
  */
 
-import { KernelError, RefusedError } from "./loader.mjs";
+import { DOSE_ARRAYS, TIME_ARRAYS, KernelError, RefusedError, encodeAnalysis, useBinary } from "./loader.mjs";
 
 /** The URL of the worker of this package, for a page which builds its own workers. */
 export const WORKER_URL = new URL("./worker.mjs", import.meta.url);
@@ -33,12 +33,6 @@ export function defaultWorkers() {
   const cores = globalThis.navigator?.hardwareConcurrency ?? 4;
   return Math.max(1, Math.min(8, cores));
 }
-
-/** The arrays of a batch which carry one block per sample over the time axis. */
-const TIME_ARRAYS = ["times", "values", "sd", "se", "n", "nominal_time"];
-
-/** The arrays of a batch which carry one block per sample over the dose axis. */
-const DOSE_ARRAYS = ["dose_amount", "dose_time", "dose_duration"];
 
 /**
  * The arrays of a batch which carry one value per sample.
@@ -101,21 +95,24 @@ function dtypeOf(values) {
  * @returns {object} the request of those rows
  */
 export function shardRequest(request, start, end) {
+  return sliceRequest(request, start, end, false);
+}
+
+// When packing, the encoder reads numeric ranges directly from the original batch.
+function sliceRequest(request, start, end, metadataOnly) {
   const batch = { ...request.batch };
   const rows = end - start;
-  for (const name of TIME_ARRAYS) {
-    if (Array.isArray(batch[name])) {
-      batch[name] = batch[name].slice(start * batch.n_time, end * batch.n_time);
-    }
-  }
-  for (const name of DOSE_ARRAYS) {
-    if (Array.isArray(batch[name])) {
-      batch[name] = batch[name].slice(start * batch.max_doses, end * batch.max_doses);
-    }
-  }
-  for (const name of SAMPLE_ARRAYS) {
-    if (Array.isArray(batch[name])) {
-      batch[name] = batch[name].slice(start, end);
+  const groups = metadataOnly
+    ? [[["substances", "routes"], 1]]
+    : [[TIME_ARRAYS, batch.n_time], [DOSE_ARRAYS, batch.max_doses], [SAMPLE_ARRAYS, 1]];
+  for (const [names, width] of groups) {
+    for (const name of names) {
+      const values = batch[name];
+      if (values instanceof Float64Array) {
+        batch[name] = values.subarray(start * width, end * width);
+      } else if (Array.isArray(values)) {
+        batch[name] = values.slice(start * width, end * width);
+      }
     }
   }
   batch.sample_shape = [rows];
@@ -409,7 +406,7 @@ export async function createPool({
         }
         running.set(worker, job);
         worker.ref?.();
-        worker.post({ kind: job.kind, id: job.id, request: job.request });
+        worker.post({ kind: job.kind, id: job.id, request: job.request }, job.transfer);
       }
     }
     if (running.size === 0) {
@@ -422,7 +419,7 @@ export async function createPool({
   let next = 0;
 
   /** Queue one call and answer when its worker has. */
-  function submit(kind, request, signal) {
+  function submit(kind, request, signal, range) {
     if (closed) {
       throw new KernelError("internal", "this pool is closed");
     }
@@ -438,10 +435,14 @@ export async function createPool({
       // the listener of the signal is dropped as soon as the job settles: one long lived signal
       // over many calls would otherwise collect one listener per call
       let forget = () => {};
+      // Transfer only a fresh allocation, never the caller's backing buffer.
+      const packed = kind === "analyze" && about?.binary_request === "PKB1" && useBinary(request?.batch)
+        ? encodeAnalysis(request, range) : null;
       const job = {
         id,
         kind,
-        request,
+        request: packed ?? request,
+        transfer: packed ? [packed.buffer] : [],
         signal,
         resolve: (answer) => {
           forget();
@@ -501,8 +502,12 @@ export async function createPool({
       for (let start = 0; start < rows; start += size) {
         ranges.push([start, Math.min(rows, start + size)]);
       }
+      const binary = about?.binary_request === "PKB1" && useBinary(batch);
       const answers = await Promise.all(
-        ranges.map(([start, end]) => submit("analyze", shardRequest(request, start, end), signal)),
+        ranges.map(([first, end]) => {
+          const shard = sliceRequest(request, first, end, binary);
+          return submit("analyze", shard, signal, binary ? { first, total: rows } : undefined);
+        }),
       );
       const merged = mergeAnswers(answers);
       merged.header.sample_dims = batch.sample_dims;
