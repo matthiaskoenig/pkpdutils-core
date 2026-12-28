@@ -17,7 +17,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createRuntime } from "../loader.mjs";
+import { createRuntime, encodeAnalysis } from "../loader.mjs";
 import { bitsOf, fixtures, wasmBytes } from "./helpers.mjs";
 
 /** The relative agreement a case which goes through `exp` and `ln` has to reach. */
@@ -70,7 +70,10 @@ test("the fixture was written by the kernel this module is built from", () => {
 for (const kase of cases) {
   const how = kase.exact ? "to the bit" : `to ${TOLERANCE}`;
   test(`${kase.name}: the module answers the native build ${how} (${kase.note})`, () => {
-    const answer = runtime.analyze(kase.request);
+    const answer = runtime.analyze(JSON.stringify(kase.request));
+    const binary = runtime.analyze(encodeAnalysis(kase.request));
+    assert.deepEqual(binary.header, answer.header);
+    assert.deepEqual(bitsOf(binary.values), bitsOf(answer.values));
     assert.equal(answer.header.n_rows, kase.expected.n_rows);
     assert.deepEqual(
       answer.columns.map((column) => column.name),

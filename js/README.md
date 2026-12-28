@@ -54,6 +54,33 @@ The answer is the header and one payload: `column(name)` is a view of the payloa
 
 The memory of an instance grows to 4 GiB, the whole address space of wasm32, where the engines of 64-bit browsers and Node allow it. The module returns its addresses and lengths as the `i32` of wasm, which JavaScript reads signed, so the loader reads them unsigned and an answer above 2 GiB of the memory reads back like any other; a page which calls the exports itself does the same (`ptr >>> 0`). One answer is at most 2 GiB less 8 bytes, the largest allocation Rust allows on wasm32; a batch past that is an `internal` error which says to analyse it in shards.
 
+## Binary requests
+
+`runtime.analyze(request)` uses PKB1 for objects with at least 4 096 time
+entries or a numeric column supplied as a `Float64Array`. Small ordinary
+arrays and JSON strings keep the JSON path. To encode once and analyse
+several times, import `encodeAnalysis` from `pkpdutils-core` and pass its
+`Uint8Array` to `runtime.analyze`. The module advertises support through
+`runtime.about.binary_request`.
+
+The first four bytes are ASCII `PKB1`. A little-endian u32 gives the length
+of the UTF-8 JSON header, followed by that header and zero padding to an
+eight-byte boundary. The header uses `analysis/1` and `batch/1`. The shape,
+coordinates, routes, substances, units and options stay in JSON. Each
+present numeric field has an empty array in the header. Absent optional
+fields are null or omitted and consume no payload.
+
+The payload contains row-major little-endian f64 arrays in this order.
+
+* `times`, `values`, `sd`, `se`, `n`, `nominal_time` have `n_time` entries per row.
+* `lloq` has one entry per row.
+* `dose_amount`, `dose_time`, `dose_duration` have `max_doses` entries per row.
+
+Non-finite values and dose padding travel as IEEE 754 values. The pool
+packs each shard directly from its row range and transfers a fresh buffer.
+The caller retains its inputs. The module copies each numeric block into the
+owned Rust batch and applies the same validation as for JSON.
+
 ## A pool of workers
 
 A wasm instance is single threaded. The pool compiles the module once, runs one instance per worker and cuts the rows of a batch into one shard per worker:

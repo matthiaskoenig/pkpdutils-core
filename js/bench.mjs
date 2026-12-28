@@ -9,13 +9,10 @@
 // `js/bench.mjs` of `sbmlsim-core`: three warm up calls, then the median of twenty, three
 // rounds, and the best round's median is reported.
 //
-// Four columns, because a page pays for more than the analysis: `encode` is `JSON.stringify` of
-// the request, `call` is the analysis of a request which is already a string (so the JSON of the
-// request is paid by the column before it and not twice), `whole` is the two together, which is
-// what a page which hands over an object pays, and `pool` is the same object through one
-// instance per worker, where the encoding happens in the workers and in parallel.
+// The encode and call timings use the same path as an object of this shape.
+// Whole includes packing and transfer into wasm, pool also includes merging.
 
-import { createRuntime } from "./loader.mjs";
+import { createRuntime, encodeAnalysis, useBinary } from "./loader.mjs";
 import { createPool, defaultWorkers } from "./pool.mjs";
 import { manifest } from "./version.mjs";
 import { readFileSync } from "node:fs";
@@ -143,16 +140,18 @@ for (const name of asked) {
     process.exit(1);
   }
   const request = requestOf(shape);
-  const text = JSON.stringify(request);
-  const encode = await time(() => JSON.stringify(request));
-  const call = await time(() => runtime.analyze(text));
+  const pack = useBinary(request.batch) ? encodeAnalysis : JSON.stringify;
+  const packed = pack(request);
+  const encode = await time(() => pack(request));
+  const call = await time(() => runtime.analyze(packed));
   const whole = await time(() => runtime.analyze(request));
   const sharded = await time(() => pool.analyze(request));
   rows.push({
     name,
     rows: shape.rows,
     points: shape.rows * shape.points,
-    bytes: text.length,
+    bytes: packed.length,
+    format: typeof packed === "string" ? "JSON" : "PKB1",
     encode,
     call,
     whole,

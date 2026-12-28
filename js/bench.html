@@ -93,7 +93,7 @@
       // the largest request still reports the others, and every run yields to the event loop
       // afterwards: a page which never yields is a page a tool cannot read the result out of and
       // a tab which looks hung.
-      import { createRuntime } from "./loader.mjs";
+      import { createRuntime, encodeAnalysis, useBinary } from "./loader.mjs";
       import { createPool, defaultWorkers } from "./pool.mjs";
 
       const SHAPES = {
@@ -206,10 +206,11 @@
         document.getElementById("status").textContent = `running ${name}`;
         await new Promise((resolve) => setTimeout(resolve, 0));
         const request = requestOf(shape);
-        const text = JSON.stringify(request);
+        const pack = useBinary(request.batch) ? encodeAnalysis : JSON.stringify;
+        const packed = pack(request);
         const measured = {
-          encode: await time(() => JSON.stringify(request)),
-          call: await time(() => runtime.analyze(text)),
+          encode: await time(() => pack(request)),
+          call: await time(() => runtime.analyze(packed)),
           whole: await time(() => runtime.analyze(request)),
           pool: await time(() => pool.analyze(request)),
         };
@@ -219,7 +220,7 @@
           name,
           size,
           thousands(points),
-          `${(text.length / 1e6).toFixed(1)} MB`,
+          `${(packed.length / 1e6).toFixed(1)} MB`,
           measured.encode.toFixed(2),
           measured.call.toFixed(2),
           measured.whole.toFixed(2),

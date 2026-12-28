@@ -1,7 +1,7 @@
 //! The WebAssembly host of `pkpdutils-core`.
 //!
 //! One `cdylib` for `wasm32-unknown-unknown` with the raw C ABI of the engine of
-//! `sbmlsim-core`: a page allocates bytes with `pkpd_alloc`, writes a JSON request into them,
+//! `sbmlsim-core`: a page allocates bytes with `pkpd_alloc`, writes a JSON or PKB1 request,
 //! calls an entry point, reads the answer at `pkpd_output_ptr` for `pkpd_output_len` bytes and
 //! frees its request. There is no wasm-bindgen, no import of any kind
 //! (`crates/wasm/tests/imports.rs` asserts it) and no thread: a page which wants several cores

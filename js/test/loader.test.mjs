@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createRuntime, KernelError, OUTPUT_FORMAT } from "../loader.mjs";
+import { createRuntime, encodeAnalysis, KernelError, OUTPUT_FORMAT } from "../loader.mjs";
 import { options, packageVersion, request, wasmBytes } from "./helpers.mjs";
 
 /** One runtime for every test of this file, since a call of one does not outlive itself. */
@@ -92,4 +92,30 @@ test("two calls do not see each other's output", () => {
   // its own output buffer since
   assert.equal(cmax[0], 8);
   assert.equal(first.column("cmax")[0], 8);
+});
+
+test("PKB1 validates array lengths and framing before analysis", () => {
+  const packed = encodeAnalysis(request());
+  const oversized = packed.slice();
+  new DataView(oversized.buffer).setUint32(4, 0xffff_ffff, true);
+  const extra = new Uint8Array(packed.length + 8);
+  extra.set(packed);
+  for (const bad of [packed.slice(0, 5), packed.slice(0, -1), extra, oversized]) {
+    assert.throws(() => runtime.analyze(bad), (error) => error.kind === "malformed");
+  }
+  const short = request();
+  short.batch.times.pop();
+  assert.throws(() => encodeAnalysis(short), (error) => error.kind === "malformed");
+  const invalid = request();
+  invalid.batch.values[1] = null;
+  assert.throws(() => encodeAnalysis(invalid), (error) => error.kind === "malformed");
+  assert.equal(runtime.analyze(packed).column("cmax")[0], 8);
+});
+
+test("typed requests retain IEEE values in the aligned payload", () => {
+  const input = request();
+  input.batch.values = Float64Array.of(-0, NaN, Infinity, -Infinity);
+  const bytes = encodeAnalysis(input);
+  const start = 8 + Math.ceil(new DataView(bytes.buffer).getUint32(4, true) / 8) * 8;
+  assert.deepEqual(new Float64Array(bytes.buffer, start + 32, 4), input.batch.values);
 });
