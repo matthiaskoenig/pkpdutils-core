@@ -58,6 +58,10 @@ pub(crate) fn percentile_of_sorted(sorted: &[f64], level: f64) -> f64 {
     };
     let gamma = virtual_index - below as f64;
     let (low, high) = (sorted[below], sorted[above]);
+    interpolate(low, high, gamma)
+}
+
+fn interpolate(low: f64, high: f64, gamma: f64) -> f64 {
     let span = high - low;
     if gamma >= 0.5 {
         high - span * (1.0 - gamma)
@@ -66,9 +70,54 @@ pub(crate) fn percentile_of_sorted(sorted: &[f64], level: f64) -> f64 {
     }
 }
 
+/// Both confidence limits of a finite row. Select the inner ranks and
+/// scan only the two short tails for their neighbours. A narrow interval
+/// may share a rank, in which case the sorted implementation is simpler.
+pub(crate) fn interval(values: &mut [f64], low: f64, high: f64) -> (f64, f64) {
+    let last = values.len().saturating_sub(1) as f64;
+    let (a, b) = (last * low, last * high);
+    let (i, j) = (a.floor() as usize, b.floor() as usize);
+    if values.len() < 64 || !(0.0 <= low && low <= high && high < 1.0) || i + 1 >= j {
+        values.sort_unstable_by(f64::total_cmp);
+        return (
+            percentile_of_sorted(values, low),
+            percentile_of_sorted(values, high),
+        );
+    }
+    let (left, second, rest) = values.select_nth_unstable_by(i + 1, f64::total_cmp);
+    let first = left.iter().copied().max_by(f64::total_cmp).unwrap();
+    let (_, third, right) = rest.select_nth_unstable_by(j - i - 2, f64::total_cmp);
+    let fourth = right.iter().copied().min_by(f64::total_cmp).unwrap();
+    (
+        interpolate(first, *second, a - i as f64),
+        interpolate(*third, fourth, b - j as f64),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_intervals_match_sorted_interpolation_bit_for_bit() {
+        for n in [2, 63, 64, 65, 257, 1000] {
+            let mut row: Vec<_> = (0..n)
+                .map(|k| match k % 7 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    _ => ((k * 73) % 97) as f64 - 47.0,
+                })
+                .collect();
+            let mut sorted = row.clone();
+            sorted.sort_by(f64::total_cmp);
+            for lo in [0., 0.001, 0.025, 0.1, 0.4, 0.49, 0.5] {
+                let hi = 1.0 - lo;
+                let (low, high) = interval(&mut row, lo, hi);
+                assert_eq!(low.to_bits(), percentile_of_sorted(&sorted, lo).to_bits());
+                assert_eq!(high.to_bits(), percentile_of_sorted(&sorted, hi).to_bits());
+            }
+        }
+    }
 
     type Case = (&'static [f64], f64, f64);
 
