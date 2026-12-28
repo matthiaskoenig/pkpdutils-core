@@ -11,9 +11,8 @@ import struct
 import sys
 from pathlib import Path
 
-import pytest
-
 import pkpdutils_core
+import pytest
 
 PT_DYNAMIC = 2
 DT_FLAGS = 30
