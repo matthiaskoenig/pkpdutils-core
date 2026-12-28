@@ -29,7 +29,7 @@ use pkpdutils_abi::{
 
 use crate::KernelError;
 use crate::parameters::{PARAMETERS, RowParameters, Scratch};
-use crate::percentile::percentile_of_sorted;
+use crate::percentile::interval;
 use crate::random::Draws;
 use crate::shard::rows_of;
 use crate::stats::normal_isf;
@@ -326,9 +326,7 @@ pub(crate) fn reduce_replicates(
             }
             scratch.clear();
             scratch.extend(row.iter().copied().filter(|x| x.is_finite()));
-            scratch.sort_unstable_by(f64::total_cmp);
-            low[r] = percentile_of_sorted(&scratch, q_low / 100.0);
-            high[r] = percentile_of_sorted(&scratch, q_high / 100.0);
+            (low[r], high[r]) = interval(&mut scratch, q_low / 100.0, q_high / 100.0);
             let n = n_subjects.map(|values| values[r]);
             let sqrt_n = n.map(f64::sqrt);
             let (row_sd, row_se) = match spread_kind {
@@ -668,58 +666,97 @@ where
         // Keep about 32 KiB of draws per tile, splitting even a single
         // group across workers. Shard boundaries never enter the RNG index.
         let width = (4096 / n_time.max(1)).clamp(1, 128);
-        let tiles_per_row = n_boot.div_ceil(width);
-        let tiles = rows_of(rows * tiles_per_row, n_time, shards, |tile, scratch| {
-            let row = tile / tiles_per_row;
-            let first = tile % tiles_per_row * width;
+        let tile = |row: usize,
+                    first: usize,
+                    scratch: &mut Scratch,
+                    buffer: &mut [f64],
+                    emit: &mut dyn FnMut(usize, &RowParameters)| {
             let count = width.min(n_boot - first);
-            let mut values = vec![0.0; count * n_time];
+            let values = &mut buffer[..count * n_time];
             resample_values(
                 &points[row * n_time..(row + 1) * n_time],
                 &draws,
                 ((start + row) as u64 * n_boot as u64 + first as u64) * n_time as u64,
                 options.kind == Kind::Concentration,
-                &mut values,
+                values,
             );
-            // Retain only columns consumed by the reduction. Each curve
-            // and its RowParameters can be discarded immediately.
-            let mut output = vec![0.0; columns.len() * count];
             for i in 0..count {
                 let answer = analyse(start + row, &values[i * n_time..(i + 1) * n_time], scratch);
-                for (j, (_, read, factor)) in columns.iter().enumerate() {
-                    output[j * count + i] = read(&answer) * factor;
+                emit(i, &answer);
+            }
+        };
+        let empty_columns = |capacity| {
+            columns
+                .iter()
+                .map(|(column, _, _)| Replicates {
+                    name: column.name.clone(),
+                    values: Vec::with_capacity(capacity),
+                })
+                .collect::<Vec<_>>()
+        };
+        let reduce = |replicates: &[Replicates], range: std::ops::Range<usize>| {
+            let block_point: Vec<_> = columns
+                .iter()
+                .map(|(column, _, _)| ParameterColumn {
+                    name: column.name.clone(),
+                    unit: column.unit.clone(),
+                    values: column.values[range.clone()].to_vec(),
+                })
+                .collect();
+            reduce_replicates(
+                replicates,
+                &block_point,
+                options.bootstrap_spread,
+                estimates.n_subjects.map(|values| &values[range.clone()]),
+                options.ci_level,
+                &usable_rows[range],
+            )
+        };
+        let workers = shards.max(1);
+        if rows >= workers {
+            // Complete groups have independent reductions. Write the draws
+            // directly into each worker's columns in replicate order.
+            parts.extend(rows_of(workers, n_time, workers, |worker, scratch| {
+                let first = worker * rows / workers;
+                let end = (worker + 1) * rows / workers;
+                let mut replicates = empty_columns((end - first) * n_boot);
+                let mut buffer = vec![0.0; width.min(n_boot) * n_time];
+                for row in first..end {
+                    for offset in (0..n_boot).step_by(width) {
+                        tile(row, offset, scratch, &mut buffer, &mut |_, answer| {
+                            for (column, (_, read, factor)) in replicates.iter_mut().zip(&columns) {
+                                column.values.push(read(answer) * factor);
+                            }
+                        });
+                    }
+                }
+                reduce(&replicates, start + first..start + end)
+            }));
+        } else {
+            // Few groups still need parallel draws. Reassemble the ordered
+            // tiles before reducing so shard boundaries never affect sums.
+            let tiles_per_row = n_boot.div_ceil(width);
+            let tiles = rows_of(rows * tiles_per_row, n_time, shards, |index, scratch| {
+                let row = index / tiles_per_row;
+                let first = index % tiles_per_row * width;
+                let count = width.min(n_boot - first);
+                let mut buffer = vec![0.0; count * n_time];
+                let mut output = vec![0.0; columns.len() * count];
+                tile(row, first, scratch, &mut buffer, &mut |i, answer| {
+                    for (j, (_, read, factor)) in columns.iter().enumerate() {
+                        output[j * count + i] = read(answer) * factor;
+                    }
+                });
+                (count, output)
+            });
+            let mut replicates = empty_columns(rows * n_boot);
+            for (count, tile) in tiles {
+                for (column, slice) in replicates.iter_mut().zip(tile.chunks_exact(count)) {
+                    column.values.extend_from_slice(slice);
                 }
             }
-            (count, output)
-        });
-        let mut replicates: Vec<Replicates> = columns
-            .iter()
-            .map(|(column, _, _)| Replicates {
-                name: column.name.clone(),
-                values: Vec::with_capacity(rows * n_boot),
-            })
-            .collect();
-        for (count, tile) in tiles {
-            for (column, slice) in replicates.iter_mut().zip(tile.chunks_exact(count)) {
-                column.values.extend_from_slice(slice);
-            }
+            parts.push(reduce(&replicates, start..stop));
         }
-        let block_point: Vec<ParameterColumn> = columns
-            .iter()
-            .map(|(column, _, _)| ParameterColumn {
-                name: column.name.clone(),
-                unit: column.unit.clone(),
-                values: column.values[start..stop].to_vec(),
-            })
-            .collect();
-        parts.push(reduce_replicates(
-            &replicates,
-            &block_point,
-            options.bootstrap_spread,
-            estimates.n_subjects.map(|values| &values[start..stop]),
-            options.ci_level,
-            &usable_rows[start..stop],
-        ));
         start = stop;
     }
     Ok(join_blocks(parts, n_rows))
@@ -1015,8 +1052,12 @@ fn join_blocks(parts: Vec<Vec<ParameterColumn>>, n_rows: usize) -> Vec<Parameter
         })
         .collect();
     for part in &parts {
-        for column in &mut out {
-            match part.iter().find(|other| other.name == column.name) {
+        for (index, column) in out.iter_mut().enumerate() {
+            match part
+                .get(index)
+                .filter(|other| other.name == column.name)
+                .or_else(|| part.iter().find(|other| other.name == column.name))
+            {
                 Some(found) => column.values.extend_from_slice(&found.values),
                 None => column.values.push(f64::NAN),
             }
@@ -1274,16 +1315,20 @@ mod tests {
                 ..boot_options(257, 812)
             };
             let serial = crate::analyze_batch_in_shards(&batch, &options, 1).unwrap();
-            let parallel = crate::analyze_batch_in_shards(&batch, &options, 5).unwrap();
-            assert_eq!(serial.parameters.len(), parallel.parameters.len());
-            for (a, b) in serial.parameters.iter().zip(&parallel.parameters) {
-                assert_eq!(a.name, b.name);
-                assert_eq!(
-                    a.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                    b.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                    "{}",
-                    a.name
-                );
+            // Uneven whole-group partitions, one group per worker, then
+            // more workers than groups (the split-replicate fallback).
+            for shards in [2, 3, 5] {
+                let parallel = crate::analyze_batch_in_shards(&batch, &options, shards).unwrap();
+                assert_eq!(serial.parameters.len(), parallel.parameters.len());
+                for (a, b) in serial.parameters.iter().zip(&parallel.parameters) {
+                    assert_eq!(a.name, b.name);
+                    assert_eq!(
+                        a.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        b.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "{}",
+                        a.name
+                    );
+                }
             }
         }
     }
