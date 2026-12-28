@@ -120,19 +120,29 @@ pub(crate) fn window_statistics(
     if columns == 0 {
         return;
     }
-    fill_windows(t, y, &regressable[..columns], out, &mut [], columns);
+    fill_windows(
+        t,
+        y,
+        &regressable[..columns],
+        &mut [],
+        columns,
+        |i, sums, origin| {
+            out[i] = window_of(sums, t[origin], y[origin]);
+        },
+    );
 }
 
 /// Resume the reverse sum at the first unchanged suffix, when available.
-/// A retry shifts the origin of every window, invalidating all saved sums.
+/// Return the origin of the final pass. A retry shifts every window,
+/// invalidating all saved sums.
 fn fill_windows(
     t: &[f64],
     y: &[f64],
     valid: &[bool],
-    out: &mut [WindowStats],
     suffixes: &mut [Sums],
     changed: usize,
-) -> bool {
+    mut emit: impl FnMut(usize, Sums, usize),
+) -> usize {
     let columns = valid.len();
 
     let first = valid.iter().position(|&p| p).unwrap_or(0);
@@ -168,15 +178,23 @@ fn fill_windows(
             if let Some(slot) = suffixes.get_mut(s) {
                 *slot = sums;
             }
-            out[s] = window_of(sums, x_origin, y_origin);
+            emit(s, sums, origin);
         }
-        return origin == first;
+        return origin;
     }
-    false
+    first
 }
 
-/// The regression of the window the suffix sums describe.
-fn window_of(sums: Sums, x_origin: f64, y_origin: f64) -> WindowStats {
+/// Shared arithmetic for scoring a candidate and reporting the winning fit.
+struct Regression {
+    slope: f64,
+    residual: f64,
+    sxx_c: f64,
+    r2: f64,
+    adjusted: f64,
+}
+
+fn regression(sums: Sums) -> Option<Regression> {
     let Sums {
         n,
         sx,
@@ -204,19 +222,29 @@ fn window_of(sums: Sums, x_origin: f64, y_origin: f64) -> WindowStats {
         };
         // `numpy.clip` lets a NaN through, which `f64::clamp` does as well
         let r2 = (1.0 - residual / syy_c).clamp(0.0, 1.0);
-        WindowStats {
-            n,
+        Some(Regression {
             slope,
-            // the intercept at the original t = 0, not at the origin of the sums
-            intercept: (sy - slope * sx) / n + y_origin - slope * x_origin,
+            residual,
+            sxx_c,
             r2,
-            // the degrees of freedom are n - 2 and the adjusted value is not clipped,
-            // so it may well be negative
-            r2_adj: 1.0 - (1.0 - r2) * (n - 1.0) / (n - 2.0),
-            se_slope: (residual / (n - 2.0) / sxx_c).sqrt(),
-        }
+            adjusted: 1.0 - (1.0 - r2) * (n - 1.0) / (n - 2.0),
+        })
     } else {
-        WindowStats::NONE
+        None
+    }
+}
+
+fn window_of(sums: Sums, x_origin: f64, y_origin: f64) -> WindowStats {
+    let Some(fit) = regression(sums) else {
+        return WindowStats::NONE;
+    };
+    WindowStats {
+        n: sums.n,
+        slope: fit.slope,
+        intercept: (sums.sy - fit.slope * sums.sx) / sums.n + y_origin - fit.slope * x_origin,
+        r2: fit.r2,
+        r2_adj: fit.adjusted,
+        se_slope: (fit.residual / (sums.n - 2.0) / fit.sxx_c).sqrt(),
     }
 }
 
@@ -317,6 +345,8 @@ pub(crate) struct DeltaWindows {
     concentrations: Vec<f64>,
     logs: Vec<f64>,
     stats: Vec<WindowStats>,
+    eligibility: Vec<Eligibility>,
+    scores: Vec<f64>,
     suffixes: Vec<Sums>,
     reusable: bool,
 }
@@ -338,7 +368,6 @@ impl DeltaWindows {
         };
         self.concentrations.resize(n, f64::NAN);
         self.logs.resize(n, 0.0);
-        self.stats.resize(n, WindowStats::NONE);
         self.suffixes.resize(n, Sums::default());
         for (i, &value) in c.iter().enumerate() {
             if self.concentrations[i] != value {
@@ -347,15 +376,64 @@ impl DeltaWindows {
                 changed = changed.max(i + 1);
             }
         }
-        self.reusable = fill_windows(
+        if phase.method != TerminalMethod::BestFit {
+            self.stats.resize(n, WindowStats::NONE);
+            let origin = fill_windows(
+                t,
+                &self.logs,
+                points,
+                &mut self.suffixes,
+                changed,
+                |i, sums, origin| {
+                    self.stats[i] = window_of(sums, t[origin], self.logs[origin]);
+                },
+            );
+            self.reusable = origin == 0;
+            return select_fit(t, c, n, points, &self.stats, imax, phase);
+        }
+
+        // Score only the affected suffixes. The peak can move, so keep
+        // eligibility independent of the first allowed window.
+        self.eligibility.resize(n, Eligibility::TooShort);
+        self.scores.resize(n, f64::NAN);
+        let origin = fill_windows(
             t,
             &self.logs,
             points,
-            &mut self.stats,
             &mut self.suffixes,
             changed,
+            |i, sums, _| {
+                if let Some(fit) = regression(sums) {
+                    self.eligibility[i] = eligibility(sums.n, fit.slope, phase);
+                    self.scores[i] = fit.adjusted;
+                } else {
+                    self.eligibility[i] = Eligibility::TooShort;
+                    self.scores[i] = f64::NAN;
+                }
+            },
         );
-        select_fit(t, c, n, points, &self.stats, imax, phase)
+        self.reusable = origin == 0;
+        let first = if phase.exclude_cmax { imax + 1 } else { 0 };
+        let chosen = best_fit(
+            self.eligibility
+                .iter()
+                .copied()
+                .zip(self.scores.iter().copied()),
+            first,
+            phase,
+        );
+        // Only the winner needs an intercept and slope standard error.
+        let mut fit = collect(
+            t,
+            |i| window_of(self.suffixes[i], t[origin], self.logs[origin]),
+            points,
+            chosen,
+            phase,
+        );
+        if let Some(threshold) = phase.relative_warning {
+            fit.flags |= low_concentration(t, c, n, points, &fit, threshold);
+        }
+        fit
     }
 }
 
@@ -380,7 +458,13 @@ fn select_fit(
         // snaps forward over the very mask this reads; the mirror stays so the two agree
         // whatever `collect` does later.
         TerminalMethod::Manual => chosen_from(points),
-        TerminalMethod::BestFit => best_fit(stats, first_allowed, phase),
+        TerminalMethod::BestFit => best_fit(
+            stats
+                .iter()
+                .map(|w| (eligibility(w.n, w.slope, phase), w.r2_adj)),
+            first_allowed,
+            phase,
+        ),
         TerminalMethod::LastN => last_n(stats, first_allowed, last, phase),
         // always after the maximum, whatever `exclude_cmax` says
         TerminalMethod::AllAfterTmax => {
@@ -388,7 +472,7 @@ fn select_fit(
             with_slope_test(stats, after.min(last), after < n_valid, phase)
         }
     };
-    let mut fit = collect(t, stats, points, chosen, phase);
+    let mut fit = collect(t, |i| stats[i], points, chosen, phase);
     if let Some(threshold) = phase.relative_warning {
         fit.flags |= low_concentration(t, c, n_valid, points, &fit, threshold);
     }
@@ -435,7 +519,7 @@ pub(crate) fn fit_in_window(
         })
         .collect();
     let (points, stats) = row_statistics(t, c, n_valid, &selected);
-    let mut fit = collect(t, &stats, &points, chosen_from(&points), phase);
+    let mut fit = collect(t, |i| stats[i], &points, chosen_from(&points), phase);
     if let Some(threshold) = phase.relative_warning {
         fit.flags |= low_concentration(t, c, n_valid, &points, &fit, threshold);
     }
@@ -491,6 +575,25 @@ struct Chosen {
     flags: NcaFlag,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Eligibility {
+    TooShort,
+    NonDeclining,
+    Candidate,
+}
+
+fn eligibility(n: f64, slope: f64, phase: &TerminalPhase) -> Eligibility {
+    if n >= f64::from(phase.min_points) {
+        if slope < 0.0 {
+            Eligibility::Candidate
+        } else {
+            Eligibility::NonDeclining
+        }
+    } else {
+        Eligibility::TooShort
+    }
+}
+
 /// The window of the largest adjusted R squared, preferring more points within the tolerance.
 ///
 /// The band is **absolute**: every window within `tie_tolerance` below the row's best adjusted R
@@ -498,29 +601,27 @@ struct Chosen {
 /// most points. The best adjusted R squared only wins when it is also the earliest, so a strict
 /// greater-than picks a different, shorter window on real data. `min_adj_r2` is not consulted
 /// here, only in [`collect`].
-fn best_fit(stats: &[WindowStats], first_allowed: usize, phase: &TerminalPhase) -> Chosen {
-    let min_points = f64::from(phase.min_points);
+fn best_fit(
+    windows: impl Iterator<Item = (Eligibility, f64)> + Clone,
+    first_allowed: usize,
+    phase: &TerminalPhase,
+) -> Chosen {
+    let mut allowed = windows.enumerate().skip(first_allowed);
     let mut best = f64::NEG_INFINITY;
     let mut any_window = false;
     let mut any_candidate = false;
-    for window in stats.iter().skip(first_allowed) {
-        // a NaN count fails the comparison, so a degenerate window is no candidate
-        if window.n >= min_points {
-            any_window = true;
-            if window.slope < 0.0 {
-                any_candidate = true;
-                if window.r2_adj > best {
-                    best = window.r2_adj;
-                }
+    for (_, (status, score)) in allowed.clone() {
+        any_window |= status != Eligibility::TooShort;
+        if status == Eligibility::Candidate {
+            any_candidate = true;
+            if score > best {
+                best = score;
             }
         }
     }
     let edge = best - phase.tie_tolerance;
-    let start = stats
-        .iter()
-        .enumerate()
-        .skip(first_allowed)
-        .find(|(_, w)| w.n >= min_points && w.slope < 0.0 && w.r2_adj >= edge)
+    let start = allowed
+        .find(|(_, (status, score))| *status == Eligibility::Candidate && *score >= edge)
         .map_or(0, |(s, _)| s);
     let flags = if any_window && !any_candidate {
         // windows with enough points exist, but the curve rises over all of them
@@ -589,7 +690,7 @@ fn with_slope_test(
 /// out of the regression.
 fn collect(
     t: &[f64],
-    stats: &[WindowStats],
+    stats: impl FnOnce(usize) -> WindowStats,
     regressable: &[bool],
     chosen: Chosen,
     phase: &TerminalPhase,
@@ -609,7 +710,7 @@ fn collect(
         ),
         None => (start, start),
     };
-    let window = stats.get(start).copied().unwrap_or(WindowStats::NONE);
+    let window = stats(start);
     let passes = match phase.min_adj_r2 {
         Some(minimum) => window.r2_adj >= minimum,
         None => true,
@@ -758,6 +859,51 @@ pub(crate) fn span_flag(fit: &TerminalFit) -> NcaFlag {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dense_candidate_selection_matches_full_windows_after_perturbations() {
+        let t = [0., 1., 2., 3., 4., 5., 6., 7.];
+        let valid = [true; 8];
+        let bits = |fit: TerminalFit| {
+            [
+                fit.slope,
+                fit.intercept,
+                fit.r2,
+                fit.r2_adj,
+                fit.se_slope,
+                fit.n_points,
+                fit.t_first,
+                fit.t_last,
+            ]
+            .map(f64::to_bits)
+        };
+        for exclude_cmax in [true, false] {
+            let phase = TerminalPhase {
+                exclude_cmax,
+                ..TerminalPhase::default()
+            };
+            for row in [
+                [128., 64., 32., 16., 8., 4., 2., 1.],
+                [1., 2., 3., 4., 5., 6., 7., 8.],
+                [
+                    1e30, 1.000007, 1.000006, 1.000005, 1.000004, 1.000003, 1.000002, 1.000001,
+                ],
+            ] {
+                let mut scratch = DeltaWindows::default();
+                for index in 0..row.len() {
+                    for factor in [1.0, 0.99, 150.0] {
+                        let mut c: [f64; 8] = row;
+                        c[index] *= factor;
+                        let peak = (0..c.len()).max_by(|&a, &b| c[a].total_cmp(&c[b])).unwrap();
+                        let expected = terminal_fit(&t, &c, c.len(), &valid, peak, &phase);
+                        let actual = scratch.fit(&t, &c, &valid, peak, &phase);
+                        assert_eq!(actual.flags, expected.flags);
+                        assert_eq!(bits(actual), bits(expected));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn an_exact_fit_has_no_residual_in_any_window() {

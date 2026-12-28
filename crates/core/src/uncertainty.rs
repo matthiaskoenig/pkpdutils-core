@@ -29,7 +29,7 @@ use pkpdutils_abi::{
 
 use crate::KernelError;
 use crate::parameters::{PARAMETERS, RowParameters, Scratch};
-use crate::percentile::nan_percentile_rows;
+use crate::percentile::percentile_of_sorted;
 use crate::random::Draws;
 use crate::shard::rows_of;
 use crate::stats::normal_isf;
@@ -183,18 +183,18 @@ struct Row {
 }
 
 /// The statistics of one row, both scales at once, since a second pass costs another sum.
-fn reduce_row(row: &[f64], lognormal: bool) -> Row {
-    let mut zeroed = Vec::with_capacity(row.len());
+fn reduce_row(row: &[f64], lognormal: bool, scratch: &mut Vec<f64>) -> Row {
+    scratch.clear();
     let mut count = 0usize;
     for &value in row {
         if value.is_finite() {
-            zeroed.push(value);
+            scratch.push(value);
             count += 1;
         } else {
-            zeroed.push(0.0);
+            scratch.push(0.0);
         }
     }
-    let std = variance_of(&zeroed, |i| row[i].is_finite(), count).sqrt();
+    let std = variance_of(scratch, |i| row[i].is_finite(), count).sqrt();
     if !lognormal {
         return Row {
             count,
@@ -204,22 +204,22 @@ fn reduce_row(row: &[f64], lognormal: bool) -> Row {
             n_positive: 0,
         };
     }
-    let mut logs = Vec::with_capacity(row.len());
+    scratch.clear();
     let mut n_positive = 0usize;
     for &value in row {
         if value.is_finite() && value > 0.0 {
-            logs.push(value.ln());
+            scratch.push(value.ln());
             n_positive += 1;
         } else {
-            logs.push(0.0);
+            scratch.push(0.0);
         }
     }
     let positive = |i: usize| row[i].is_finite() && row[i] > 0.0;
     Row {
         count,
         std,
-        log_mean: mean_of(&logs, n_positive),
-        log_var: variance_of(&logs, positive, n_positive),
+        log_mean: mean_of(scratch, n_positive),
+        log_var: variance_of(scratch, positive, n_positive),
         n_positive,
     }
 }
@@ -275,6 +275,9 @@ pub(crate) fn reduce_replicates(
     if n_rows == 0 {
         return out;
     }
+    // One row of temporary storage for ordinary moments, log moments
+    // and finally both interval endpoints, across all parameter columns.
+    let mut scratch = Vec::new();
     for reps in replicates {
         let name = reps.name.as_str();
         if is_discrete(name) || is_derived(name) {
@@ -297,19 +300,8 @@ pub(crate) fn reduce_replicates(
             );
             0
         };
-        let filled: Vec<f64> = reps
-            .values
-            .iter()
-            .map(|&x| if x.is_finite() { x } else { f64::NAN })
-            .collect();
-        let (mut low, mut high) = if n_boot == 0 {
-            (vec![f64::NAN; n_rows], vec![f64::NAN; n_rows])
-        } else {
-            (
-                nan_percentile_rows(&filled, n_boot, q_low),
-                nan_percentile_rows(&filled, n_boot, q_high),
-            )
-        };
+        let mut low = vec![f64::NAN; n_rows];
+        let mut high = vec![f64::NAN; n_rows];
         let mut sd = vec![f64::NAN; n_rows];
         let mut se = vec![f64::NAN; n_rows];
         let mut geomean = vec![f64::NAN; n_rows];
@@ -322,7 +314,21 @@ pub(crate) fn reduce_replicates(
             } else {
                 &reps.values[r * n_boot..(r + 1) * n_boot]
             };
-            let stats = reduce_row(row, lognormal);
+            let estimate = estimates.values[r];
+            if !estimate.is_finite() || !usable_rows[r] {
+                continue;
+            }
+            // Preserve replicate order for the pairwise sums. Only the
+            // finite values used for percentiles need to be sorted.
+            let stats = reduce_row(row, lognormal, &mut scratch);
+            if stats.count < 2 {
+                continue;
+            }
+            scratch.clear();
+            scratch.extend(row.iter().copied().filter(|x| x.is_finite()));
+            scratch.sort_unstable_by(f64::total_cmp);
+            low[r] = percentile_of_sorted(&scratch, q_low / 100.0);
+            high[r] = percentile_of_sorted(&scratch, q_high / 100.0);
             let n = n_subjects.map(|values| values[r]);
             let sqrt_n = n.map(f64::sqrt);
             let (row_sd, row_se) = match spread_kind {
@@ -333,14 +339,12 @@ pub(crate) fn reduce_replicates(
                     (stats.std, sqrt_n.map_or(f64::NAN, |root| stats.std / root))
                 }
             };
-            let estimate = estimates.values[r];
-            let valid = estimate.is_finite() && stats.count > 1 && usable_rows[r];
             if spread_kind == BootstrapSpread::Sd {
                 // the replicates are individual curves: their percentiles bound the individuals
                 // and the interval of the estimate is the normal approximation around it, on the
                 // log scale for a log-normal parameter
-                percentile_low[r] = if valid { low[r] } else { f64::NAN };
-                percentile_high[r] = if valid { high[r] } else { f64::NAN };
+                percentile_low[r] = low[r];
+                percentile_high[r] = high[r];
                 if lognormal {
                     let relative = row_se / estimate;
                     low[r] = estimate * (-z * relative).exp();
@@ -349,11 +353,6 @@ pub(crate) fn reduce_replicates(
                     low[r] = estimate - z * row_se;
                     high[r] = estimate + z * row_se;
                 }
-            }
-            if !valid {
-                low[r] = f64::NAN;
-                high[r] = f64::NAN;
-                continue;
             }
             sd[r] = row_sd;
             se[r] = row_se;
@@ -1771,6 +1770,40 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} is not in the answer"))
             .values
             .as_slice()
+    }
+
+    #[test]
+    fn paired_intervals_match_independent_percentiles_with_holes() {
+        let values = [
+            3.,
+            f64::INFINITY,
+            -0.,
+            0.,
+            f64::NAN,
+            8.,
+            2.,
+            f64::NEG_INFINITY,
+        ];
+        let (replicates, point) = one_row(&values, 2.);
+        let clean = values.map(|v| if v.is_finite() { v } else { f64::NAN });
+        for level in [0.50, 0.90, 0.95] {
+            let answer = reduce_replicates(
+                &replicates,
+                &point,
+                BootstrapSpread::Se,
+                None,
+                level,
+                &[true],
+            );
+            let alpha = 1. - level;
+            for (name, q) in [
+                ("auc_inf_obs_ci_low", 100. * alpha / 2.),
+                ("auc_inf_obs_ci_high", 100. * (1. - alpha / 2.)),
+            ] {
+                let expected = crate::percentile::nan_percentile_rows(&clean, clean.len(), q);
+                assert_eq!(named(&answer, name)[0].to_bits(), expected[0].to_bits());
+            }
+        }
     }
 
     #[test]

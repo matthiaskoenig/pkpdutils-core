@@ -39,7 +39,7 @@ pub(crate) fn nan_percentile_rows(values: &[f64], n_cols: usize, q: f64) -> Vec<
 }
 
 /// The linear percentile at `level = q / 100` of the ascending values without `NaN`.
-fn percentile_of_sorted(sorted: &[f64], level: f64) -> f64 {
+pub(crate) fn percentile_of_sorted(sorted: &[f64], level: f64) -> f64 {
     let count = sorted.len();
     if count == 0 || level.is_nan() {
         return f64::NAN;
