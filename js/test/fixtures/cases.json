@@ -1,8 +1,8 @@
 {
   "source": "scripts/wasm_fixtures.py, the native build of this kernel; every number is the answer of pkpdutils_core.analyze_batch as its bits",
   "pkpdutils": "2.1.1",
-  "pkpdutils_core": "0.9.0",
-  "commit": "8fd1d9d4898d92ef2e4689cb812b8e7e16cb2913",
+  "pkpdutils_core": "0.9.1",
+  "commit": "649d51bbd84043a9528dd96a9c138406ed22eba1",
   "cases": [
     {
       "name": "single_dose",

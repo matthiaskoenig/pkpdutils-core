@@ -36,8 +36,8 @@ parallel = ["pkpdutils-core/parallel"]
 # `parallel` feature of the kernel is not enabled here by default: which features a wheel carries
 # is settled where the wheel is built, and a build without it runs every shard plan in the
 # calling thread, which is the same numbers and one thread
-pkpdutils-abi = { path = "../abi", version = "0.9.0" }
-pkpdutils-core = { path = "../core", version = "0.9.0" }
+pkpdutils-abi = { path = "../abi", version = "0.9.1" }
+pkpdutils-core = { path = "../core", version = "0.9.1" }
 pyo3 = { workspace = true }
 numpy = { workspace = true }
 
@@ -60,7 +60,11 @@ numpy = { workspace = true }
 # each other's heaps. The macOS wheel therefore links none, which also takes the C toolchain out
 # of a source install there.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-mimalloc = "0.1"
+#
+# `local_dynamic_tls`: without it one object of the TLS model `initial-exec` puts every thread
+# local of the extension into the small static block of glibc, and a library which is loaded
+# later finds no room (`import torch`). `tests/test_static_tls.py` holds it.
+mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
 
 [dev-dependencies]
 # the tests build their numpy arrays in a real interpreter, which `auto-initialize` starts on the
