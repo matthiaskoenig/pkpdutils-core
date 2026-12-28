@@ -37,5 +37,6 @@ def dynamic_flags(data: bytes) -> int:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="static TLS of glibc")
 def test_the_extension_claims_no_static_tls() -> None:
+    """The dynamic section of the installed module does not set `DF_STATIC_TLS`."""
     (extension,) = Path(pkpdutils_core.__file__).parent.glob("*.so")
     assert not dynamic_flags(extension.read_bytes()) & DF_STATIC_TLS
