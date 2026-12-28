@@ -64,15 +64,19 @@ pub const SHARD_WORK_THRESHOLD: usize = 4_096;
 /// to compute with.
 pub(crate) const SHARDS_PER_THREAD: usize = 4;
 
-/// The number of threads the shards of a plan would run on.
-///
-/// `rayon::current_num_threads` is the size of the pool the shards would land in, which is the
-/// global pool, or the pool of a host which installed its own, or what `RAYON_NUM_THREADS` says.
-/// A build without the `parallel` feature has no pool and answers `1`.
+/// Estimate parallelism without initializing Rayon's global registry.
+/// Inside an installed pool the actual size is already available.
 pub(crate) fn threads() -> usize {
     #[cfg(feature = "parallel")]
     {
-        rayon::current_num_threads().max(1)
+        if rayon::current_thread_index().is_some() {
+            return rayon::current_num_threads();
+        }
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&n| n != 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
     }
     #[cfg(not(feature = "parallel"))]
     {
@@ -94,10 +98,9 @@ pub(crate) fn threads() -> usize {
 /// in 0.47 ms over four shards and in 0.26 ms over eighty, because the shards are not equally
 /// expensive and the pool steals what a thread has left over.
 ///
-/// The work is tested before the pool is asked how large it is, so a batch below the threshold
-/// never starts the pool: `rayon::current_num_threads` builds the global pool, and a host which
-/// only ever sends small batches should not find twenty threads in its process because it asked
-/// for a plan.
+/// Planning never starts a pool. Outside a Rayon worker the estimate uses
+/// `RAYON_NUM_THREADS` or available CPU parallelism. A host that configures
+/// a different global pool size can supply an explicit shard count.
 ///
 /// ```
 /// # use pkpdutils_core::automatic_shards;
@@ -378,6 +381,24 @@ mod tests {
             ("a window per sample", by_label),
             ("a limit of quantification, zero before tmax", below_limit),
         ]
+    }
+
+    #[test]
+    fn reused_columns_are_overwritten_across_shapes_and_units() {
+        let options = NcaOptions::default();
+        let batch = above_the_threshold();
+        let mut previous = analyze_batch_in_shards(&batch, &options, 1).unwrap();
+        let ptr = previous.parameters[0].values.as_ptr();
+        for n in [batch.n_samples(), 7, 1] {
+            let mut next = mixed_batch(n, N_TIME);
+            next.time_unit = "min".to_owned();
+            next.unit = "mg/ml".to_owned();
+            let fresh = analyze_batch_in_shards(&next, &options, 1).unwrap();
+            let reused = crate::analyze_batch_reusing(&next, &options, Some(3), previous).unwrap();
+            assert_eq!(ptr, reused.parameters[0].values.as_ptr());
+            assert_eq!(fresh, reused);
+            previous = reused;
+        }
     }
 
     #[test]

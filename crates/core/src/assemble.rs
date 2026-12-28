@@ -94,52 +94,163 @@ const CANDIDATE_VARIABLES: [CandidateVariable; 3] = [
     },
 ];
 
-/// The result of an analysis of `rows`, with every column in its reported unit.
-///
-/// `candidates` are the windows the terminal selection could have chosen from, which only an
-/// analysis of a single row reports and which the caller therefore collects only for one.
-///
-/// `amount` and `volume` are the units of an excreted amount and of a collected volume, which
-/// resolve the placeholders `{amount}` and `{volume}`; the concentration analysis has neither
-/// and passes `None`.
-///
-/// # Errors
-///
-/// Whatever [`unit_of`] refuses: the units of a batch are no part of `Batch::validate`, so a
-/// unit this build cannot read and a batch with doses but without a dose unit both reach this
-/// point. The first is a [`KernelError::Unsupported`] a host routes its own path on, the second
-/// a [`KernelError::Batch`] naming the variable.
-pub(crate) fn result_of(
-    batch: &Batch,
-    options: &NcaOptions,
-    rows: &[RowResult],
-    candidates: &[Candidate],
-    amount: Option<&str>,
-    volume: Option<&str>,
-) -> Result<AnalysisResult, KernelError> {
-    let context = context_of(batch, amount, volume);
-    let has_dose = batch.max_doses > 0;
-    let n_samples = rows.len();
-    let mut parameters = parameter_columns(rows, has_dose, &context)?;
-    // `n` goes after every parameter and before the boolean variables, where `nca` writes it
-    parameters.push(subject_counts(batch, n_samples, &context)?);
-    Ok(AnalysisResult {
-        parameters,
-        point_variables: {
-            let mut variables = candidate_variables(candidates, n_samples, &context)?;
-            variables.extend(interval_variables(batch, rows, &context)?);
-            variables
-        },
-        boolean_variables: acceptance_variables(n_samples),
-        text_variables: Vec::new(),
-        flags: rows.iter().map(|r| r.parameters.flags.bits()).collect(),
-        coords: coordinates(batch, rows, has_dose),
-        ..AnalysisResult::new(
-            batch.sample_dims.clone(),
-            batch.sample_shape.clone(),
-            Attributes::of(batch, resolved_options(batch, options)),
+/// A shard owns disjoint row ranges of every output. Only interval data needs
+/// a second pass, since its width depends on the intervals actually emitted.
+struct Output<'a> {
+    columns: Vec<(&'static Parameter, f64, &'a mut [f64])>,
+    flags: &'a mut [u32],
+    doses: Option<&'a mut [f64]>,
+    intervals: Option<&'a mut [Vec<Interval>]>,
+}
+
+impl Output<'_> {
+    #[cfg(feature = "parallel")]
+    fn split(self, at: usize) -> (Self, Self) {
+        let (left, right) = self
+            .columns
+            .into_iter()
+            .map(|(p, factor, values)| {
+                let (a, b) = values.split_at_mut(at);
+                ((p, factor, a), (p, factor, b))
+            })
+            .unzip();
+        let flags = self.flags.split_at_mut(at);
+        let doses = self.doses.map(|v| v.split_at_mut(at)).unzip();
+        let intervals = self.intervals.map(|v| v.split_at_mut(at)).unzip();
+        (
+            Self {
+                columns: left,
+                flags: flags.0,
+                doses: doses.0,
+                intervals: intervals.0,
+            },
+            Self {
+                columns: right,
+                flags: flags.1,
+                doses: doses.1,
+                intervals: intervals.1,
+            },
         )
-    })
+    }
+
+    fn fill(mut self, rows: &crate::Rows<'_>, first: usize, shards: usize) -> Vec<Candidate> {
+        #[cfg(feature = "parallel")]
+        if shards > 1 && self.flags.len() > 1 {
+            let count = shards.min(self.flags.len());
+            let half = count / 2;
+            let at = (self.flags.len() / count) * half + (self.flags.len() % count).min(half);
+            let (left, right) = self.split(at);
+            rayon::join(
+                || left.fill(rows, first, half),
+                || right.fill(rows, first + at, count - half),
+            );
+            return Vec::new();
+        }
+        #[cfg(not(feature = "parallel"))]
+        let _ = shards;
+
+        let mut candidates = Vec::new();
+        let keep = rows.options.terminal.keep_candidates && rows.batch.n_samples() == 1;
+        let mut scratch = crate::Scratch::new(rows.batch.n_time);
+        for (i, flags) in self.flags.iter_mut().enumerate() {
+            let row = rows.row(first + i, &mut scratch, keep.then_some(&mut candidates));
+            *flags = row.parameters.flags.bits();
+            for (p, factor, values) in &mut self.columns {
+                values[i] = if p.reported_by(row.route, rows.has_dose) {
+                    (p.read)(&row.parameters) * *factor
+                } else {
+                    p.missing()
+                };
+            }
+            if let Some(doses) = &mut self.doses {
+                doses[i] = row.dose_amount;
+            }
+            if let Some(intervals) = &mut self.intervals {
+                intervals[i] = row.intervals;
+            }
+        }
+        candidates
+    }
+}
+
+/// Resolve the union of reported parameters before computing any rows. A
+/// previous result contributes storage only, never metadata or values.
+pub(super) fn result_of(
+    rows: &crate::Rows<'_>,
+    shards: usize,
+    previous: Option<AnalysisResult>,
+) -> Result<AnalysisResult, KernelError> {
+    let batch = rows.batch;
+    let n = batch.n_samples();
+    let context = context_of(batch, None, None);
+    let multiple = n > 0
+        && (rows.options.tau.is_some()
+            || (batch.max_doses > 1
+                && (0..n).any(|i| !crate::single_dose_of_row(batch, rows.options, i))));
+    let mut routes = Vec::new();
+    if let Some(per_row) = &batch.routes {
+        for &route in per_row {
+            if !routes.contains(&Some(route)) {
+                routes.push(Some(route));
+            }
+        }
+    } else if n > 0 {
+        routes.push(batch.route);
+    }
+    let mut result = AnalysisResult::new(
+        batch.sample_dims.clone(),
+        batch.sample_shape.clone(),
+        Attributes::of(batch, resolved_options(batch, rows.options)),
+    );
+    let mut storage = previous.into_iter().flat_map(|old| old.parameters);
+    let mut layout = Vec::new();
+    for p in PARAMETERS.iter().filter(|p| {
+        (multiple || !p.steady_state) && routes.iter().any(|&r| p.reported_by(r, rows.has_dose))
+    }) {
+        let (unit, factor) = unit_of(p.name, p.unit, &context)?;
+        let mut column = storage.next().unwrap_or_else(|| ParameterColumn {
+            name: String::new(),
+            unit: String::new(),
+            values: Vec::new(),
+        });
+        column.name.clear();
+        column.name.push_str(p.name);
+        column.unit = unit;
+        column.values.resize(n, 0.0);
+        result.parameters.push(column);
+        layout.push((p, factor));
+    }
+    result.coords = batch.coords.clone();
+    let mut doses = (rows.has_dose && !result.coords.iter().any(|c| c.name == DOSE_COORDINATE))
+        .then(|| vec![0.0; n]);
+    let mut intervals = (multiple && rows.options.intervals).then(|| vec![Vec::new(); n]);
+    let output = Output {
+        columns: layout
+            .into_iter()
+            .zip(&mut result.parameters)
+            .map(|((p, factor), column)| (p, factor, column.values.as_mut_slice()))
+            .collect(),
+        flags: &mut result.flags,
+        doses: doses.as_deref_mut(),
+        intervals: intervals.as_deref_mut(),
+    };
+    let candidates = output.fill(rows, 0, shards);
+    if let Some(amounts) = doses {
+        result.coords.push(SampleCoordinate {
+            name: DOSE_COORDINATE.to_string(),
+            dims: batch.sample_dims.clone(),
+            values: Coordinate::Float(amounts),
+        });
+    }
+    result.parameters.push(subject_counts(batch, n, &context)?);
+    result.point_variables = candidate_variables(&candidates, n, &context)?;
+    if let Some(intervals) = intervals {
+        result
+            .point_variables
+            .extend(interval_variables(batch, &intervals, &context)?);
+    }
+    result.boolean_variables = acceptance_variables(n);
+    Ok(result)
 }
 
 /// The uncertainty the analysis really propagates, which is what the result records.
@@ -171,63 +282,6 @@ fn resolved_options(batch: &Batch, options: &NcaOptions) -> NcaOptions {
         uncertainty: Some(resolved_uncertainty(batch, options)),
         ..options.clone()
     }
-}
-
-/// The parameter columns of a batch, one per parameter any of its rows reports.
-///
-/// A batch of one route reports exactly the parameters of that route, in the order
-/// [`PARAMETERS`] lists them. A batch which mixes routes reports the union of theirs, and a row
-/// which does not carry a parameter contributes `NaN` to its column - `0` where the variable is
-/// an integer code - as `merge_rows` of `nca.py` fills it.
-///
-/// Python orders the union of a mixed batch after the group which reports the most variables,
-/// so its order depends on which route appears first; the order here is [`PARAMETERS`] either
-/// way. A result is keyed by name on both sides, so this is a divergence in the order of a
-/// dataset and in no value of it.
-fn parameter_columns(
-    rows: &[RowResult],
-    has_dose: bool,
-    context: &UnitContext,
-) -> Result<Vec<ParameterColumn>, KernelError> {
-    let mut routes: Vec<Option<Route>> = Vec::new();
-    for row in rows {
-        if !routes.contains(&row.route) {
-            routes.push(row.route);
-        }
-    }
-    // the steady state columns belong to a batch with a multiple dose row, and the other rows of
-    // such a batch are `NaN` in them (`merge_rows` of `nca.py`)
-    let multiple = rows.iter().any(|row| row.parameters.multiple);
-    let reported = |p: &Parameter| {
-        (multiple || !p.steady_state) && routes.iter().any(|&r| p.reported_by(r, has_dose))
-    };
-    PARAMETERS
-        .iter()
-        .filter(|p| reported(p))
-        .map(|p| {
-            let (unit, factor) = unit_of(p.name, p.unit, context)?;
-            Ok(ParameterColumn {
-                name: p.name.to_string(),
-                unit,
-                values: rows
-                    .iter()
-                    .map(|row| {
-                        if p.reported_by(row.route, has_dose) {
-                            // python converts every variable but the integer ones, whose
-                            // expression is dimensionless and whose factor is therefore 1: a
-                            // multiplication by 1 leaves every double as it was, the codes of
-                            // `c0_method` included
-                            (p.read)(&row.parameters) * factor
-                        } else {
-                            // the fill of a parameter the row does not report, which no unit
-                            // converts: a NaN stays a NaN and the 0 of an integer code stays 0
-                            p.missing()
-                        }
-                    })
-                    .collect(),
-            })
-        })
-        .collect()
 }
 
 /// The number of subjects behind every sample, the variable `n` of every result.
@@ -264,30 +318,6 @@ fn subject_counts(
         unit,
         values,
     })
-}
-
-/// The coordinates of the result: those of the batch, and the dose every sample was analysed
-/// against.
-///
-/// `_to_result` of `nca.py` adds `dose_amount` over the sample dimensions for a batch which has
-/// doses and does not already name the coordinate itself, so that a parameter of the result can
-/// be normalized by the dose afterwards (`NCAResult.dose_normalized`). The amount is the one the
-/// row really ran against (`reference_dose_amount`), which is why it is read back from the rows
-/// rather than from the first column of the protocol.
-///
-/// `SampleCoordinate` carries no unit, where python writes `attrs={"units": dose_unit}` onto the
-/// coordinate. The unit is `Batch::dose_unit`, which the host sent and still holds; nothing in
-/// this contract can carry it across, so nothing is invented for it here.
-fn coordinates(batch: &Batch, rows: &[RowResult], has_dose: bool) -> Vec<SampleCoordinate> {
-    let mut coords = batch.coords.clone();
-    if has_dose && !coords.iter().any(|c| c.name == DOSE_COORDINATE) {
-        coords.push(SampleCoordinate {
-            name: DOSE_COORDINATE.to_string(),
-            dims: batch.sample_dims.clone(),
-            values: Coordinate::Float(rows.iter().map(|r| r.dose_amount).collect()),
-        });
-    }
-    coords
 }
 
 /// The candidate windows of the terminal selection, over the dimension `candidate`.
@@ -329,17 +359,17 @@ fn candidate_variables(
 /// padded, and the values are sample major: sample `i`, interval `k` at `i * size + k`.
 ///
 /// Mirrors the `interval_*` variables `compute_intervals` returns, over `(N, K)`.
-fn interval_variables(
+pub(super) fn interval_variables(
     batch: &Batch,
-    rows: &[RowResult],
+    rows: &[Vec<Interval>],
     context: &UnitContext,
 ) -> Result<Vec<PointVariable>, KernelError> {
-    if rows.iter().all(|row| row.intervals.is_empty()) {
+    if rows.iter().all(|row| row.is_empty()) {
         return Ok(Vec::new());
     }
     let size = batch
         .max_doses
-        .max(rows.iter().map(|r| r.intervals.len()).max().unwrap_or(0));
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
     INTERVAL_VARIABLES
         .iter()
         .filter(|variable| (variable.present)(batch))
@@ -349,8 +379,7 @@ fn interval_variables(
                 .iter()
                 .flat_map(|row| {
                     (0..size).map(|k| {
-                        row.intervals
-                            .get(k)
+                        row.get(k)
                             .map_or(f64::NAN, |interval| (variable.read)(interval) * factor)
                     })
                 })
@@ -438,6 +467,19 @@ pub(crate) fn factors_of(
         .collect()
 }
 
+// Expressions come exclusively from static tables. Keep only the most recent
+// context per thread, so repeated scans share parsing and normalization work
+// without locking or accumulating a registry of user-supplied unit strings.
+#[derive(Default)]
+struct UnitCache {
+    context: [Option<String>; 5],
+    entries: Vec<(&'static str, String, f64)>,
+}
+
+thread_local! {
+    static UNITS: std::cell::RefCell<UnitCache> = std::cell::RefCell::default();
+}
+
 /// The unit of one variable and the factor from the unit it was computed in to it.
 ///
 /// # Errors
@@ -457,6 +499,35 @@ pub(crate) fn factors_of(
 /// unit and whose variable is the one piece of information in that message. Python raises in the
 /// same place.
 fn unit_of(
+    name: &str,
+    expression: &'static str,
+    context: &UnitContext,
+) -> Result<(String, f64), KernelError> {
+    if expression == DIMENSIONLESS {
+        return Ok((DIMENSIONLESS.to_string(), 1.0));
+    }
+    let key = [
+        Some(context.unit),
+        Some(context.time),
+        context.dose,
+        context.amount,
+        context.volume,
+    ];
+    UNITS.with_borrow_mut(|cache| {
+        if !cache.context.iter().map(Option::as_deref).eq(key) {
+            cache.entries.clear();
+            cache.context = key.map(|value| value.map(str::to_owned));
+        }
+        if let Some((_, unit, factor)) = cache.entries.iter().find(|entry| entry.0 == expression) {
+            return Ok((unit.clone(), *factor));
+        }
+        let (unit, factor) = resolve_unit(name, expression, context)?;
+        cache.entries.push((expression, unit.clone(), factor));
+        Ok((unit, factor))
+    })
+}
+
+fn resolve_unit(
     name: &str,
     expression: &str,
     context: &UnitContext,

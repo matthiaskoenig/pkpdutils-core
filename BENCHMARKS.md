@@ -1,6 +1,30 @@
 # Benchmarks
 
-What the port bought, measured against the python package it is a port of. Every number here was measured on one machine on 2026-11-16 and is reproducible with the commands below; each table says which run it comes from, and nothing is scaled, extrapolated or rounded in the flattering direction.
+The original comparison with the Python package used one machine on 2026-11-16. Each table identifies its run. The commands below reproduce the measurements.
+
+## Direct result assembly
+
+A separate Linux run on 2026-12-28 compared commit `4321911` to direct
+column writes and cached units. The serial release example ran both shapes
+in one process on 20 logical CPUs with the system allocator.
+
+```bash
+cargo build --release --example kernel_timing
+/usr/bin/time -f '%R minor faults, %M KiB peak RSS' "${CARGO_TARGET_DIR:-target}/release/examples/kernel_timing" 1x12 100000x12
+```
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Minor page faults over the process | 1 436 201 | 614 805 |
+| Peak RSS (KiB) | 120 408 | 62 124 |
+| Median time for 100 000 x 12 (ms) | 114.78 | 68.25 |
+| Allocations per warmed 1 x 12 call | 1 733 | 250 |
+
+The allocation counts come from a separate run with a counting wrapper
+around the Rust system allocator. Both checksums matched. Load averages
+were 8.10 before and 1.57 after, so the timings are indicative. Each call
+allocated a fresh result. The optional `analyze_batch_reusing` API also
+allows a caller to pass back the previous parameter buffers.
 
 ## What is inside each timing
 
