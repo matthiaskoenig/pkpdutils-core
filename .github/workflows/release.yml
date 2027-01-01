@@ -274,7 +274,7 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "24"
           registry-url: https://registry.npmjs.org
